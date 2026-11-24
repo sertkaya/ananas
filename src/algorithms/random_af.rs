@@ -41,3 +41,25 @@ pub fn random_af(rng: &mut Rng, n: usize, percent: usize) -> AF {
     }
     af
 }
+
+/// `k` random components of `size` arguments each, attacks inside a
+/// component with probability `inner` percent, and from each component
+/// to every later one with probability `cross` percent: a framework
+/// whose strongly connected components come in a known order, like the
+/// crusti family in miniature
+pub fn layered(rng: &mut Rng, k: usize, size: usize, inner: usize, cross: usize) -> AF {
+    let mut af = AF::new(k * size);
+    for a in 0..k * size {
+        for b in 0..k * size {
+            let percent = match (a / size).cmp(&(b / size)) {
+                std::cmp::Ordering::Equal => inner,
+                std::cmp::Ordering::Less => cross,
+                std::cmp::Ordering::Greater => 0,
+            };
+            if rng.below(100) < percent {
+                af.add_attack(a, b);
+            }
+        }
+    }
+    af
+}

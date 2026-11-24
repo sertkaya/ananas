@@ -101,7 +101,7 @@ fn portfolio(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::algorithms::random_af::{random_af, Rng};
+    use crate::algorithms::random_af::{layered, random_af, Rng};
 
     /// Every stable extension of `af`, by brute force
     fn stable_extensions(af: &AF) -> Vec<HashSet<usize>> {
@@ -209,28 +209,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// `k` random components of `size` arguments each, attacks inside a
-    /// component with probability `inner` percent, and from each component
-    /// to every later one with probability `cross` percent: a framework
-    /// whose strongly connected components come in a known order, like the
-    /// crusti family in miniature
-    fn layered(rng: &mut Rng, k: usize, size: usize, inner: usize, cross: usize) -> AF {
-        let mut af = AF::new(k * size);
-        for a in 0..k * size {
-            for b in 0..k * size {
-                let percent = match (a / size).cmp(&(b / size)) {
-                    std::cmp::Ordering::Equal => inner,
-                    std::cmp::Ordering::Less => cross,
-                    std::cmp::Ordering::Greater => 0,
-                };
-                if rng.below(100) < percent {
-                    af.add_attack(a, b);
-                }
-            }
-        }
-        af
     }
 
     // On frameworks of several components, with slices of a few
