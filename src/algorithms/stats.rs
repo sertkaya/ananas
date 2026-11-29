@@ -45,6 +45,8 @@ pub struct Stats {
     // looking for a new literal to watch
     pub clause_visits: usize,
     pub clause_literals_scanned: usize,
+    // Clauses skipped without being looked at, their blocking literal true
+    pub clause_blocked: usize,
     // Propagation work, a deterministic measure of search time: attacks
     // walked for propagated literals, plus the clause visits and literals
     // scanned above
@@ -119,13 +121,14 @@ impl Display for Stats {
         write!(
             f,
             " propagating={:.1}s analysing={:.1}s deciding={:.1}s backtracking={:.1}s \
-             clause_visits={} clause_literals_scanned={} work={} \
+             clause_visits={} clause_blocked={} clause_literals_scanned={} work={} \
              pops/decision={:.1} undecided/decision={:.1} victims/decision={:.1}",
             seconds(self.propagating),
             seconds(self.analysing),
             seconds(self.deciding),
             seconds(self.backtracking),
             self.clause_visits,
+            self.clause_blocked,
             self.clause_literals_scanned,
             self.work,
             average(self.heap_pops, self.decisions),

@@ -426,6 +426,7 @@ impl<'a> Solver<'a> {
         let result = propagate_counting(&mut self.node, self.af, &mut work);
         self.stats.propagating += started.elapsed();
         self.stats.clause_visits += work.visits;
+        self.stats.clause_blocked += work.blocked;
         self.stats.clause_literals_scanned += work.literals_scanned;
         self.stats.work += work.attacks_walked + work.visits + work.literals_scanned;
         result

@@ -10,11 +10,22 @@ use crate::algorithms::node::Node;
 pub struct ClauseWork {
     /// Clauses looked at because a watched literal became false
     pub visits: usize,
+    /// Clauses skipped instead, as their blocking literal was true
+    pub blocked: usize,
     /// Literals scanned while looking for a replacement watch
     pub literals_scanned: usize,
     /// Attacks walked: for each propagated literal, its argument's
     /// attackers and victims
     pub attacks_walked: usize,
+}
+
+/// An entry of a watch list: the clause watching, and a literal of it that
+/// satisfies it when true, so that the clause need not be looked at --
+/// its other watched literal, as of when the entry was made
+#[derive(Debug, Clone, Copy)]
+pub struct Watch {
+    clause: usize,
+    blocker: Lit,
 }
 
 /// A learned clause: a disjunction of In/Out literals, and its literal
@@ -37,8 +48,8 @@ pub struct ClauseDb {
     live: usize,
     // For each argument, the clauses watching a literal that its becoming
     // in, respectively out, makes false -- i.e. watching Out(a) and In(a)
-    watch_on_in: Vec<Vec<usize>>,
-    watch_on_out: Vec<Vec<usize>>,
+    watch_on_in: Vec<Vec<Watch>>,
+    watch_on_out: Vec<Vec<Watch>>,
 }
 
 impl ClauseDb {
@@ -73,8 +84,8 @@ impl ClauseDb {
         for idx in 0..self.clauses.len() {
             if self.clauses[idx].literals.len() >= 2 {
                 let (first, second) = (self.clauses[idx].literals[0], self.clauses[idx].literals[1]);
-                self.watch(first, idx);
-                self.watch(second, idx);
+                self.watch(first, idx, second);
+                self.watch(second, idx, first);
             }
         }
         deleted
@@ -97,8 +108,8 @@ impl ClauseDb {
     pub fn add_clause(&mut self, literals: Vec<Lit>, lbd: usize) -> usize {
         let idx = self.clauses.len();
         if literals.len() >= 2 {
-            self.watch(literals[0], idx);
-            self.watch(literals[1], idx);
+            self.watch(literals[0], idx, literals[1]);
+            self.watch(literals[1], idx, literals[0]);
         }
         self.clauses.push(Clause { literals, lbd });
         self.live += 1;
@@ -106,11 +117,12 @@ impl ClauseDb {
     }
 
     /// Have clause `idx` watch `lit`: it will be looked at when `lit`
-    /// becomes false
-    pub fn watch(&mut self, lit: Lit, idx: usize) {
+    /// becomes false, unless `blocker`, another of its literals, is true
+    pub fn watch(&mut self, lit: Lit, idx: usize, blocker: Lit) {
+        let entry = Watch { clause: idx, blocker };
         match lit {
-            Lit::In(a) => self.watch_on_out[a].push(idx),
-            Lit::Out(a) => self.watch_on_in[a].push(idx),
+            Lit::In(a) => self.watch_on_out[a].push(entry),
+            Lit::Out(a) => self.watch_on_in[a].push(entry),
             Lit::Def(_) => unreachable!("clauses have no Def literals"),
         }
     }
@@ -126,7 +138,7 @@ impl ClauseDb {
 
     /// Take the list of clauses to look at now that `assigned` holds,
     /// leaving it empty; `put_watches` returns it
-    pub fn take_watches(&mut self, assigned: Lit) -> Vec<usize> {
+    pub fn take_watches(&mut self, assigned: Lit) -> Vec<Watch> {
         match assigned {
             Lit::In(a) => std::mem::take(&mut self.watch_on_in[a]),
             Lit::Out(a) => std::mem::take(&mut self.watch_on_out[a]),
@@ -136,7 +148,7 @@ impl ClauseDb {
 
     /// Return a watch list taken with `take_watches`, keeping any watches
     /// added to it in the meantime
-    pub fn put_watches(&mut self, assigned: Lit, mut list: Vec<usize>) {
+    pub fn put_watches(&mut self, assigned: Lit, mut list: Vec<Watch>) {
         let slot = match assigned {
             Lit::In(a) => &mut self.watch_on_in[a],
             Lit::Out(a) => &mut self.watch_on_out[a],
@@ -168,7 +180,9 @@ impl ClauseDb {
 }
 
 /// Look at every learned clause watching a literal that `assigned` has just
-/// made false. A clause whose other watched literal is true is left alone;
+/// made false. A clause whose blocking literal is true is skipped without
+/// being looked at at all; one whose other watched literal is true is left
+/// alone, that literal becoming its blocker;
 /// one with another literal that is not false moves its watch there; one
 /// with neither is unit, and forces its remaining literal, or falsified.
 ///
@@ -176,7 +190,11 @@ impl ClauseDb {
 /// are only ever both false at a conflict, which backtracking undoes, so
 /// after any backtrack neither watched literal is false unless the other
 /// is true and was assigned no later -- which is exactly what lets the
-/// clause be ignored until a watched literal becomes false again.
+/// clause be ignored until a watched literal becomes false again. A true
+/// blocker likewise holds from no higher a level than the watched literal
+/// whose falsification it let pass: when the watch list is looked at, that
+/// literal's level is the current one. Backtracking removes whole levels,
+/// so it never undoes the blocker and keeps the false watch.
 ///
 /// `work` is told how many clauses were looked at and how many literals
 /// scanned for a replacement watch, for the diagnostics.
@@ -191,7 +209,12 @@ pub fn propagate_clauses(assigned: Lit, node: &mut Node, work: &mut ClauseWork) 
     let mut result = Ok(());
     let mut i = 0;
     while i < list.len() {
-        let idx = list[i];
+        let Watch { clause: idx, blocker } = list[i];
+        if node.lit_value(blocker) == Some(true) {
+            work.blocked += 1;
+            i += 1;
+            continue;
+        }
         work.visits += 1;
         // Keep the literal just falsified second, so the first is the one
         // that may still save the clause.
@@ -203,6 +226,7 @@ pub fn propagate_clauses(assigned: Lit, node: &mut Node, work: &mut ClauseWork) 
             clause[0]
         };
         if node.lit_value(first) == Some(true) {
+            list[i].blocker = first;
             i += 1;
             continue;
         }
@@ -214,7 +238,7 @@ pub fn propagate_clauses(assigned: Lit, node: &mut Node, work: &mut ClauseWork) 
             let clause = node.clauses_mut().clause_mut(idx);
             clause.swap(1, k + 2);
             let new_watch = clause[1];
-            node.clauses_mut().watch(new_watch, idx);
+            node.clauses_mut().watch(new_watch, idx, first);
             list.swap_remove(i);
             continue;
         }
