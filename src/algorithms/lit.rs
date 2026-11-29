@@ -2,12 +2,15 @@
 //! outcomes of assigning them.
 
 /// Whether an argument belongs to a node's set: decided either way, or not
-/// yet decided
+/// yet decided. The numbers are chosen for the learned clauses (see
+/// `clauses`): XORed with a literal code's low bit, they give 0 for a true
+/// literal, 1 for a false one, and 2 or 3 for an undecided one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Value {
-    Undecided,
-    In,
-    Out,
+    Undecided = 2,
+    In = 0,
+    Out = 1,
 }
 
 /// Why an argument was assigned its value. Recorded with every assignment
@@ -26,8 +29,8 @@ pub enum Reason {
     /// In because it is the only usable defender left against the given
     /// argument, which must be defeated: every other attacker of it is out
     OnlyDefender(usize),
-    /// Forced by the learned clause with the given index: every other
-    /// literal of it is false
+    /// Forced by the learned clause starting at the given position of the
+    /// clause store: every other literal of it is false
     Clause(usize),
 }
 

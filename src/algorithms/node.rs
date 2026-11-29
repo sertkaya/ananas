@@ -136,6 +136,7 @@ impl Node {
 
     /// Whether a literal is true or false under the assignment, or `None`
     /// while it is not decided
+    #[cfg(test)]
     pub fn lit_value(&self, lit: Lit) -> Option<bool> {
         match lit {
             Lit::In(a) => match self.value[a] {
@@ -150,6 +151,30 @@ impl Node {
             },
             Lit::Def(a) => self.known_defeated[a].then_some(true),
         }
+    }
+
+    /// The value of the clause literal with code `code` (see `clauses`):
+    /// `clauses::TRUE`, `clauses::FALSE`, or anything else while undecided
+    #[inline]
+    pub fn code_value(&self, code: u32) -> u8 {
+        self.value[(code >> 1) as usize] as u8 ^ (code as u8 & 1)
+    }
+
+    /// Delete the learned clauses `doomed` says to (see `ClauseDb::reduce`),
+    /// and rename the clauses the trail's reasons name, which must survive.
+    /// Returns how many were deleted.
+    pub fn reduce_clauses(&mut self, doomed: impl Fn(usize) -> bool) -> usize {
+        let (deleted, moved) = self.clauses.reduce(doomed);
+        for &lit in &self.trail {
+            if let Lit::In(a) | Lit::Out(a) = lit
+                && let Reason::Clause(r) = self.reason[a]
+            {
+                let k = moved.binary_search_by_key(&r, |&(old, _)| old)
+                    .expect("a reason on the trail is never deleted");
+                self.reason[a] = Reason::Clause(moved[k].1);
+            }
+        }
+        deleted
     }
 
     /// The learned clauses and their watches

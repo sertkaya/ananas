@@ -217,26 +217,26 @@ impl<'a> Solver<'a> {
     /// for an assignment on the trail, which analysis may still need.
     fn reduce_clauses(&mut self) {
         let db = self.node.clauses();
-        let mut locked = vec![false; db.clause_count()];
+        let mut locked = Vec::new();
         for &lit in self.node.trail() {
             if let Lit::In(a) | Lit::Out(a) = lit
-                && let Reason::Clause(idx) = self.node.reason(a)
+                && let Reason::Clause(r) = self.node.reason(a)
             {
-                locked[idx] = true;
+                locked.push(r);
             }
         }
-        let mut removable: Vec<(usize, usize)> = (0..db.clause_count())
-            .filter(|&idx| db.is_live(idx) && !locked[idx] && db.lbd(idx) > GLUE_LBD && db.clause(idx).len() >= 2)
-            .map(|idx| (db.lbd(idx), idx))
+        locked.sort_unstable();
+        let mut removable: Vec<(usize, usize)> = db.refs()
+            .filter(|&r| locked.binary_search(&r).is_err() && db.lbd(r) > GLUE_LBD && db.len(r) >= 2)
+            .map(|r| (db.lbd(r), r))
             .collect();
-        // Worst first: highest LBD, and among equals the oldest
-        removable.sort_unstable_by_key(|&(lbd, idx)| (std::cmp::Reverse(lbd), idx));
+        // Worst first: highest LBD, and among equals the oldest, which
+        // starts first
+        removable.sort_unstable_by_key(|&(lbd, r)| (std::cmp::Reverse(lbd), r));
         removable.truncate(removable.len() / 2);
-        let mut doomed = vec![false; db.clause_count()];
-        for &(_, idx) in &removable {
-            doomed[idx] = true;
-        }
-        let deleted = self.node.clauses_mut().reduce(|idx, _, _| doomed[idx]);
+        let mut doomed: Vec<usize> = removable.iter().map(|&(_, r)| r).collect();
+        doomed.sort_unstable();
+        let deleted = self.node.reduce_clauses(|r| doomed.binary_search(&r).is_ok());
         self.stats.reductions += 1;
         self.stats.deleted += deleted;
         self.stats.clauses = self.node.clauses().live_count();

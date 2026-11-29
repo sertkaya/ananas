@@ -63,7 +63,7 @@ fn antecedents(arg: usize, reason: Reason, node: &Node, af: &AF, out: &mut Vec<L
         }
         Reason::Clause(idx) => {
             out.extend(
-                node.clauses().clause(idx).iter().filter(|&&l| l.arg() != arg).map(|&l| l.negated()),
+                node.clauses().literals(idx).filter(|l| l.arg() != arg).map(|l| l.negated()),
             );
         }
     }
@@ -91,7 +91,7 @@ fn conflict_literals(conflict: Conflict, node: &Node, af: &AF) -> Option<Vec<Lit
             lits.extend(af.attackers(b).map(|&c| Lit::Out(c)));
         }
         Conflict::Clause(idx) => {
-            lits.extend(node.clauses().clause(idx).iter().map(|&l| l.negated()));
+            lits.extend(node.clauses().literals(idx).map(|l| l.negated()));
         }
     }
     Some(lits)
