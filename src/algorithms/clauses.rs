@@ -76,13 +76,30 @@ pub struct ClauseDb {
     // For each literal code, the clauses watching that literal, to be
     // looked at when it becomes false
     watches: Vec<Vec<Watch>>,
+    // Whether a true blocker spares looking at a clause. Off, the search
+    // is the one before blocking literals, for comparing the two.
+    blocking: bool,
 }
+
+/// The environment variable that, when set, turns blocking literals off
+pub const NO_BLOCKING: &str = "ANANAS_NO_BLOCKING";
 
 impl ClauseDb {
     /// An empty database for a framework of `argument_count` arguments
     pub fn new(argument_count: usize) -> ClauseDb {
         assert!(argument_count <= (Code::MAX >> 1) as usize, "too many arguments for 32-bit literal codes");
-        ClauseDb { arena: Vec::new(), live: 0, watches: vec![Vec::new(); 2 * argument_count] }
+        ClauseDb {
+            arena: Vec::new(),
+            live: 0,
+            watches: vec![Vec::new(); 2 * argument_count],
+            blocking: std::env::var_os(NO_BLOCKING).is_none(),
+        }
+    }
+
+    /// Use blocking literals or not, whatever the environment says
+    #[cfg(test)]
+    pub fn set_blocking(&mut self, on: bool) {
+        self.blocking = on;
     }
 
     /// Delete every clause `doomed` says to, closing the gaps, and rebuild
@@ -219,12 +236,13 @@ pub fn propagate_clauses(assigned: Lit, node: &mut Node, work: &mut ClauseWork) 
         // every assignment takes.
         return Ok(());
     }
+    let blocking = node.clauses().blocking;
     let mut list = std::mem::take(&mut node.clauses_mut().watches[falsified as usize]);
     let mut result = Ok(());
     let mut i = 0;
     while i < list.len() {
         let Watch { clause, blocker } = list[i];
-        if node.code_value(blocker) == TRUE {
+        if blocking && node.code_value(blocker) == TRUE {
             work.blocked += 1;
             i += 1;
             continue;

@@ -279,6 +279,13 @@ impl<'a> Solver<'a> {
         self.next_restart = unit * luby(1);
     }
 
+    /// Look at every clause a falsified watch names, true blocker or not:
+    /// the search before blocking literals, as a reference for testing them
+    #[cfg(test)]
+    pub fn set_blocking(&mut self, on: bool) {
+        self.node.clauses_mut().set_blocking(on);
+    }
+
     /// Decide every argument in once no target is left, instead of by its
     /// saved phase, as a reference for testing phase saving
     #[cfg(test)]
@@ -923,6 +930,47 @@ mod tests {
         assert!(restarts > 100, "too few restarts ({restarts}) to mean much");
         assert!(conflicts > 2000, "too few conflicts ({conflicts}) to mean much");
         // Random frameworks this dense refute most queries, so YES is rare
+        assert!(answers[0] >= 5 && answers[1] > 50, "answers too one-sided: {answers:?}");
+    }
+
+    // Blocking literals only spare looking at satisfied clauses: with and
+    // without them the answers agree, and the blockers do get used.
+    #[test]
+    fn test_blocking_keeps_answers() {
+        let mut rng = Rng::new(13);
+        let mut blocked = [0, 0];
+        let mut answers = [0, 0];
+        for round in 0..120 {
+            let n = 60 + rng.below(61);
+            let percent = [10, 15][rng.below(2)];
+            let af = random_af(&mut rng, n, percent);
+            let query = rng.below(n);
+            for semantics in [Semantics::Complete, Semantics::Stable] {
+                let mut solvers = [true, false].map(|on| {
+                    let mut solver = Solver::new(&af, semantics, false);
+                    solver.set_blocking(on);
+                    solver.set_first_reduction(5);
+                    solver.set_restart_unit(1);
+                    solver
+                });
+                let with = solvers[0].solve(&[query]);
+                let without = solvers[1].solve(&[query]);
+                assert_eq!(with.is_some(), without.is_some(),
+                    "round {round}, {semantics:?}, query {query}: {with:?} vs {without:?}\n{af}");
+                if let Some(extension) = &with {
+                    let valid = match semantics {
+                        Semantics::Complete => af.is_complete(extension),
+                        Semantics::Stable => af.is_stable(extension),
+                    };
+                    assert!(valid && extension.contains(&query), "round {round}: {extension:?}\n{af}");
+                }
+                answers[usize::from(with.is_none())] += 1;
+                blocked[0] += solvers[0].stats().clause_blocked;
+                blocked[1] += solvers[1].stats().clause_blocked;
+            }
+        }
+        assert!(blocked[0] > 1000, "too few clauses skipped by a blocker ({})", blocked[0]);
+        assert_eq!(blocked[1], 0, "a blocker was used while off");
         assert!(answers[0] >= 5 && answers[1] > 50, "answers too one-sided: {answers:?}");
     }
 }
