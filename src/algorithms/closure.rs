@@ -54,13 +54,27 @@ fn set_out(arg: usize, reason: Reason, node: &mut Node) -> Result<(), Conflict> 
 /// attackers are checked exactly against the assignment.
 ///
 /// Fails if the branch is dead.
+#[inline(always)]
 fn resolve_defenders(b: usize, node: &mut Node, af: &AF) -> Result<(), Conflict> {
-    if !node.known_defeated(b) || node.usable_defenders_count(b) > 1 {
-        // Either nothing demands that `b` be defeated, or there is still a
-        // choice of defenders against it: a flag and an array read, and
-        // nothing is forced or settled.
+    // Usually either nothing demands that `b` be defeated, or there is
+    // still a choice of defenders against it, and nothing is forced or
+    // settled. Both facts are read and combined without short-circuiting:
+    // whether `b` is known defeated goes either way about half the time,
+    // which the processor cannot predict, while both together hold on only
+    // 0.03--3% of the calls, so one branch that is almost never taken
+    // replaces one that is often mispredicted.
+    let urgent = node.known_defeated(b) & (node.usable_defenders_count(b) <= 1);
+    if !urgent {
         return Ok(());
     }
+    settle_defenders(b, node, af)
+}
+
+/// The rare part of `resolve_defenders`: `b` must be defeated and has at
+/// most one usable defender left by the count. Kept out of line, so that
+/// the common path stays small where it is inlined.
+#[inline(never)]
+fn settle_defenders(b: usize, node: &mut Node, af: &AF) -> Result<(), Conflict> {
     if node.is_defeated(af, b) {
         // A member already attacks `b`, so the demand is met.
         return Ok(());
