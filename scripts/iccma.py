@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Run ananas on ICCMA'25 instances and compare with the competition results.
+"""Run ananas on ICCMA'25 or ICCMA'23 instances and compare with the
+competition results.
 
-    scripts/iccma.py select TASK [--per-family N] [--hard] [--all]
-    scripts/iccma.py run TASK [instances...] [--all] [--timeout S] [--jobs J]
+    scripts/iccma.py [--bench 25|23] select TASK [--per-family N] [--hard] [--all]
+    scripts/iccma.py [--bench 25|23] run TASK [instances...] [--all] [--timeout S] [--jobs J]
                          [--solver NAME=COMMAND ...]
 
 `select` prints instance names, one per line, chosen from the results
@@ -24,8 +25,15 @@ from the results file, capped at the same limit -- the timeouts, wrong
 answers and PAR2 score, and the instances solved per family. Exit status
 is 1 if any answer is wrong.
 
-The benchmark directory is iccma2025-benchmarks/ next to this repository's
-root, with AFs/ holding the .af and .arg files and the results CSV.
+With --bench 25 (the default) the benchmark directory is
+iccma2025-benchmarks/ in this repository's root, with AFs/ holding the .af
+and .arg files and the results CSV. With --bench 23 the instances are in
+iccma2023_benchmarks/benchmarks/main/ and the results in
+iccma2023_benchmarks/results/iccma23_main_nolimits_results.csv, extracted
+from the competition's logs by its extract_main_nolimits.py. That file
+holds both tracks without saying which: fudge's rows are its no-limits
+runs (the script skips its main-track ones), and mu-toksia is
+mu-toksia_glucose, which stands in for mutoksia here.
 """
 
 import argparse
@@ -42,11 +50,19 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BENCH = os.path.join(ROOT, 'iccma2025-benchmarks')
-AFS = os.path.join(BENCH, 'AFs')
-RESULTS = os.path.join(BENCH, 'iccma25_main_results.csv')
 ANANAS = os.path.join(ROOT, 'target', 'release', 'ananas')
 REFERENCE_SOLVERS = ('fudge', 'mutoksia')
+# Per benchmark set: the instances, the results file, and the names its
+# solvers have there where they differ from ours
+BENCHMARKS = {
+    '25': (os.path.join(ROOT, 'iccma2025-benchmarks', 'AFs'),
+           os.path.join(ROOT, 'iccma2025-benchmarks', 'iccma25_main_results.csv'),
+           {}),
+    '23': (os.path.join(ROOT, 'iccma2023_benchmarks', 'benchmarks', 'main'),
+           os.path.join(ROOT, 'iccma2023_benchmarks', 'results', 'iccma23_main_nolimits_results.csv'),
+           {'mu-toksia_glucose': 'mutoksia'}),
+}
+AFS, RESULTS, ALIASES = BENCHMARKS['25']
 
 
 def family(instance):
@@ -61,7 +77,7 @@ def load_results(task):
     with open(RESULTS) as f:
         for row in csv.DictReader(f, delimiter=';'):
             if row['TASK'] == task:
-                by[row['INSTANCE']][row['SOLVER']] = row
+                by[row['INSTANCE']][ALIASES.get(row['SOLVER'], row['SOLVER'])] = row
     return by
 
 
@@ -72,7 +88,7 @@ def reference(results):
     answers = set()
     for solver in REFERENCE_SOLVERS:
         row = results.get(solver)
-        if row is None or row['TIMEOUT'] == 'true':
+        if row is None or row['TIMEOUT'] == 'true' or row.get('MEMOUT') == 'true':
             return None
         answer = row['ANSWER']
         if answer == 'NA' and row['TASK'].startswith('SE-'):
@@ -288,6 +304,8 @@ def summarize(task, instances, solved, timeout, wrong, others):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--bench', choices=sorted(BENCHMARKS), default='25',
+                        help="the ICCMA benchmark set, '25 (default) or '23")
     sub = parser.add_subparsers(dest='command', required=True)
     s = sub.add_parser('select')
     s.add_argument('task')
@@ -303,6 +321,8 @@ def main():
     r.add_argument('--solver', action='append', default=[], metavar='NAME=COMMAND',
                    help='also run this ICCMA-interface solver; repeatable')
     args = parser.parse_args()
+    global AFS, RESULTS, ALIASES
+    AFS, RESULTS, ALIASES = BENCHMARKS[args.bench]
     if args.command == 'select':
         print('\n'.join(select(args.task, args.per_family, args.hard, args.all)))
     else:
