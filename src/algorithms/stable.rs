@@ -10,13 +10,13 @@ use crate::algorithms::search::{Order, Outcome, Solver};
 /// exists, `None` otherwise. If `verbose`, prints search diagnostics to
 /// stderr.
 pub fn dc_st(af: &AF, arg: usize, verbose: bool) -> Option<HashSet<usize>> {
-    portfolio(af, &[arg], SLICE, Order::Topological, verbose, "dc_st").0
+    portfolio(af, &[arg], SLICE, Order::Topological, verbose, "dc_st").answer
 }
 
 /// Solve SE-ST: return some stable extension of `af`, or `None` if it has
 /// none. If `verbose`, prints search diagnostics to stderr.
 pub fn se_st(af: &AF, verbose: bool) -> Option<HashSet<usize>> {
-    portfolio(af, &[], SLICE, Order::Topological, verbose, "se_st").0
+    portfolio(af, &[], SLICE, Order::Topological, verbose, "se_st").answer
 }
 
 // The propagation work each search of the portfolio gets per turn, about
@@ -26,6 +26,22 @@ const SLICE: usize = 50_000_000;
 // framework, the topological order is the activity order, and the
 // portfolio would run the same search twice
 const ONE_COMPONENT: f64 = 0.9;
+
+/// What the portfolio found, and how
+#[cfg_attr(not(test), allow(dead_code))] // how is for the tests
+struct Portfolio {
+    answer: Option<HashSet<usize>>,
+    // The order of the search that answered
+    winner: Order,
+    // Whether the second search was dropped as a duplicate of the first
+    duplicate: bool,
+}
+
+/// Whether two searches have made the same decisions so far, and so,
+/// being deterministic, are in the same state
+fn coincide(a: &Solver, b: &Solver) -> bool {
+    a.trace() == b.trace() && a.stats().decisions == b.stats().decisions
+}
 
 /// Find a stable extension containing `assumptions` with two searches
 /// taking turns in one thread: one deciding in topological order, one by
@@ -49,8 +65,15 @@ const ONE_COMPONENT: f64 = 0.9;
 /// crusti_200_0.1_127_15 DC-ST.) (st_542 SE-ST, one component holding 94% of the
 /// arguments, ran the identical search twice and timed out at 900s
 /// instead of 62s; so a framework that is essentially one component gets
-/// a single search.) Returns the answer and the order of the search that
-/// found it.
+/// a single search.) The two orders can also coincide on frameworks of
+/// several components: the activity order starts with all activities
+/// tied, broken by argument id, and if the lowest ids lie in the first
+/// component its conflicts keep it there. Two searches that made the same
+/// decisions in their first turns are taken for the same search, and the
+/// second is dropped. They could still part later, but on the 267 SE-ST
+/// and DC-ST queries of ICCMA'25 taking at least 0.2s none did: 12 ran
+/// the same search twice to the end, and all others differed after the
+/// first round.
 fn portfolio(
     af: &AF,
     assumptions: &[usize],
@@ -58,7 +81,7 @@ fn portfolio(
     first: Order,
     verbose: bool,
     name: &str,
-) -> (Option<HashSet<usize>>, Order) {
+) -> Portfolio {
     let orders = match first {
         Order::Topological => [Order::Topological, Order::Activity],
         Order::Activity => [Order::Activity, Order::Topological],
@@ -70,20 +93,36 @@ fn portfolio(
             eprintln!("[{name} portfolio] one component, a single search");
             eprintln!("[{name} stats] {}", topological.stats());
         }
-        return (answer, Order::Topological);
+        return Portfolio { answer, winner: Order::Topological, duplicate: false };
     }
     // The other search is only made once the first has had a turn
     let mut searches: [Option<Solver>; 2] = match first {
         Order::Topological => [Some(topological), None],
         Order::Activity => [None, Some(topological)],
     };
+    let mut round = 0;
+    let mut duplicate = false;
     let (answer, winner) = 'rounds: loop {
         for (i, order) in orders.into_iter().enumerate() {
+            if duplicate && i == 1 {
+                break;
+            }
             let search = searches[i].get_or_insert_with(|| Solver::with_order(af, Semantics::Stable, verbose, order));
             match search.solve_limited(assumptions, slice) {
                 Outcome::Extension(extension) => break 'rounds (Some(extension), order),
                 Outcome::NoExtension => break 'rounds (None, order),
                 Outcome::Unknown => {}
+            }
+        }
+        round += 1;
+        if round == 1 {
+            let [Some(a), Some(b)] = &searches else { unreachable!("both searches have had a turn") };
+            if coincide(a, b) {
+                duplicate = true;
+                searches[1] = None;
+                if verbose {
+                    eprintln!("[{name} portfolio] the searches coincide, the {:?} one goes on alone", orders[0]);
+                }
             }
         }
     };
@@ -95,7 +134,7 @@ fn portfolio(
             }
         }
     }
-    (answer, winner)
+    Portfolio { answer, winner, duplicate }
 }
 
 #[cfg(test)]
@@ -199,7 +238,7 @@ mod tests {
                 let assumptions: Vec<usize> = query.into_iter().collect();
                 let expected = stable.iter().any(|set| assumptions.iter().all(|a| set.contains(a)));
                 let first = [Order::Topological, Order::Activity][rng.below(2)];
-                match portfolio(&af, &assumptions, slice, first, false, "test").0 {
+                match portfolio(&af, &assumptions, slice, first, false, "test").answer {
                     Some(extension) => {
                         assert!(expected, "round {round}, {assumptions:?}: YES wrongly\n{af}");
                         assert!(assumptions.iter().all(|a| extension.contains(a)) && af.is_stable(&extension),
@@ -234,7 +273,7 @@ mod tests {
             for assumptions in [vec![], vec![query]] {
                 let expected = Solver::new(&af, Semantics::Stable, false).solve(&assumptions);
                 let first = [Order::Topological, Order::Activity][rng.below(2)];
-                let (answer, order) = portfolio(&af, &assumptions, 1 + rng.below(3), first, false, "test");
+                let Portfolio { answer, winner: order, .. } = portfolio(&af, &assumptions, 1 + rng.below(3), first, false, "test");
                 won[(order == Order::Activity) as usize] += 1;
                 second_answered += (order != first) as usize;
                 assert_eq!(answer.is_some(), expected.is_some(),
@@ -251,5 +290,46 @@ mod tests {
         assert!(won[0] > 200 && won[1] > 200, "one search hardly ever answers: {won:?}");
         assert!(second_answered > 40, "the second search rarely answers ({second_answered})");
         assert!(answers[0] > 200 && answers[1] > 100, "answers too one-sided: {answers:?}");
+    }
+
+    // The portfolio drops the second search exactly when, run alone for
+    // a turn each, the two orders make the same decisions. Layered
+    // frameworks number their components in topological order, so the
+    // activity order, its ties broken by id, often starts out as the
+    // topological one does.
+    #[test]
+    fn test_portfolio_drops_only_duplicates() {
+        let mut rng = Rng::new(21);
+        let mut kept = 0;
+        let mut dropped = 0;
+        for round in 0..400 {
+            let k = 2 + rng.below(4);
+            let size = 15 + rng.below(16);
+            let (inner, cross) = (4 + rng.below(9), 2 + rng.below(7));
+            let af = paired(layered(&mut rng, k, size, inner, cross));
+            let query = rng.below(k * size);
+            for assumptions in [vec![], vec![query]] {
+                let first = [Order::Topological, Order::Activity][rng.below(2)];
+                let slice = 20 + rng.below(200);
+                let found = portfolio(&af, &assumptions, slice, first, false, "test");
+                let turns = [Order::Topological, Order::Activity].map(|order| {
+                    let mut search = Solver::with_order(&af, Semantics::Stable, false, order);
+                    let outcome = search.solve_limited(&assumptions, slice);
+                    (matches!(outcome, Outcome::Unknown), search.decisions().to_vec())
+                });
+                let single = Solver::with_order(&af, Semantics::Stable, false, Order::Topological)
+                    .largest_component_share() >= ONE_COMPONENT;
+                if single || !(turns[0].0 && turns[1].0) {
+                    // A single search, or answered within the first round
+                    assert!(!found.duplicate, "round {round}, {assumptions:?}");
+                    continue;
+                }
+                let same = turns[0].1 == turns[1].1;
+                assert_eq!(found.duplicate, same, "round {round}, {assumptions:?}: {:?} vs {:?}\n{af}",
+                    turns[0].1, turns[1].1);
+                if same { dropped += 1 } else { kept += 1 }
+            }
+        }
+        assert!(dropped > 50 && kept > 50, "dropped {dropped}, kept {kept}");
     }
 }

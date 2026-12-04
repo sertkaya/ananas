@@ -80,7 +80,18 @@ pub struct Solver<'a> {
     next_restart: usize,
     restarts: usize,
     restart_unit: usize,
+    // A fingerprint of the decisions made so far, in order: searches with
+    // equal traces have, but for a vanishing chance, made the same
+    // decisions, and being deterministic are in the same state
+    trace: u64,
+    // The decisions themselves, for the tests to check the trace against
+    #[cfg(test)]
+    decisions: Vec<Lit>,
 }
+
+// FNV-1a over 64 bits: the trace's start and multiplier
+const TRACE_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const TRACE_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 // The search restarts after RESTART_UNIT times the Luby sequence's next
 // term conflicts: short runs mostly, with ever longer ones in between, so
@@ -208,6 +219,9 @@ impl<'a> Solver<'a> {
             next_restart: RESTART_UNIT * luby(1),
             restarts: 0,
             restart_unit: RESTART_UNIT,
+            trace: TRACE_BASIS,
+            #[cfg(test)]
+            decisions: Vec::new(),
         }
     }
 
@@ -260,6 +274,18 @@ impl<'a> Solver<'a> {
     /// The diagnostics gathered so far
     pub fn stats(&self) -> &Stats {
         &self.stats
+    }
+
+    /// A fingerprint of the decisions made so far, equal for searches
+    /// that made the same ones
+    pub fn trace(&self) -> u64 {
+        self.trace
+    }
+
+    /// The decisions made so far
+    #[cfg(test)]
+    pub fn decisions(&self) -> &[Lit] {
+        &self.decisions
     }
 
     /// Reduce the clause database for the first time after `conflicts`
@@ -413,9 +439,17 @@ impl<'a> Solver<'a> {
                         return Outcome::Extension(self.node.arguments());
                     };
                     self.stats.decisions += 1;
-                    if let Lit::Out(_) = lit {
-                        self.stats.out_decisions += 1;
-                    }
+                    let code = match lit {
+                        Lit::In(a) => 2 * a as u64,
+                        Lit::Out(a) => {
+                            self.stats.out_decisions += 1;
+                            2 * a as u64 + 1
+                        }
+                        Lit::Def(_) => unreachable!("decisions are on In and Out only"),
+                    };
+                    self.trace = (self.trace ^ code).wrapping_mul(TRACE_PRIME);
+                    #[cfg(test)]
+                    self.decisions.push(lit);
                     self.node.new_level();
                     result = assign_literal(lit, Reason::Decision, &mut self.node)
                         .and_then(|()| self.propagate());
