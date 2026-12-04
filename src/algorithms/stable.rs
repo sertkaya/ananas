@@ -70,10 +70,12 @@ fn coincide(a: &Solver, b: &Solver) -> bool {
 /// tied, broken by argument id, and if the lowest ids lie in the first
 /// component its conflicts keep it there. Two searches that made the same
 /// decisions in their first turns are taken for the same search, and the
-/// second is dropped. They could still part later, but on the 267 SE-ST
-/// and DC-ST queries of ICCMA'25 taking at least 0.2s none did: 12 ran
-/// the same search twice to the end, and all others differed after the
-/// first round.
+/// second is dropped. They can still part later, but rarely: of the
+/// SE-ST and DC-ST queries of ICCMA'25 and ICCMA'23 whose searches were
+/// alike after the first round, 16 ran the same search twice to the end
+/// and one (crusti_g2io_200_0.1_127_46 DC-ST, ICCMA'23) parted in round
+/// 18, where the search kept answered anyway; all other searches
+/// differed after the first round.
 fn portfolio(
     af: &AF,
     assumptions: &[usize],
