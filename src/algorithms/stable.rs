@@ -10,13 +10,39 @@ use crate::algorithms::search::{Order, Outcome, Solver};
 /// exists, `None` otherwise. If `verbose`, prints search diagnostics to
 /// stderr.
 pub fn dc_st(af: &AF, arg: usize, verbose: bool) -> Option<HashSet<usize>> {
-    portfolio(af, &[arg], SLICE, Order::Topological, verbose, "dc_st").answer
+    stable(af, &[arg], verbose, "dc_st")
 }
 
 /// Solve SE-ST: return some stable extension of `af`, or `None` if it has
 /// none. If `verbose`, prints search diagnostics to stderr.
 pub fn se_st(af: &AF, verbose: bool) -> Option<HashSet<usize>> {
-    portfolio(af, &[], SLICE, Order::Topological, verbose, "se_st").answer
+    stable(af, &[], verbose, "se_st")
+}
+
+/// The environment variable that, when set, replaces the portfolio by the
+/// topological search alone, for comparing the two
+pub const NO_PORTFOLIO: &str = "ANANAS_NO_PORTFOLIO";
+
+/// Find a stable extension containing `assumptions`, with the portfolio
+/// or, if `NO_PORTFOLIO` is set, with the topological search alone
+fn stable(af: &AF, assumptions: &[usize], verbose: bool, name: &str) -> Option<HashSet<usize>> {
+    if std::env::var_os(NO_PORTFOLIO).is_some() {
+        alone(af, assumptions, Order::Topological, verbose, name)
+    } else {
+        portfolio(af, assumptions, SLICE, Order::Topological, verbose, name).answer
+    }
+}
+
+/// Find a stable extension containing `assumptions` with one search in
+/// the given order
+fn alone(af: &AF, assumptions: &[usize], order: Order, verbose: bool, name: &str) -> Option<HashSet<usize>> {
+    let mut search = Solver::with_order(af, Semantics::Stable, verbose, order);
+    let answer = search.solve(assumptions);
+    if verbose {
+        eprintln!("[{name}] the {order:?} search alone");
+        eprintln!("[{name} stats] {}", search.stats());
+    }
+    answer
 }
 
 // The propagation work each search of the portfolio gets per turn, about
@@ -219,6 +245,39 @@ mod tests {
             af.add_attack(a + 1, a);
         }
         af
+    }
+
+    // A single search, in either order, as with ANANAS_NO_PORTFOLIO,
+    // agrees with brute force
+    #[test]
+    fn test_alone_matches_brute_force() {
+        let mut rng = Rng::new(23);
+        let mut yes = 0;
+        for round in 0..300 {
+            let n = 4 + rng.below(9);
+            let percent = [10, 20, 35][rng.below(3)];
+            let mut af = random_af(&mut rng, n, percent);
+            if rng.below(2) == 1 {
+                af = paired(af);
+            }
+            let stable = stable_extensions(&af);
+            for query in std::iter::once(None).chain((0..n).map(Some)) {
+                let assumptions: Vec<usize> = query.into_iter().collect();
+                let expected = stable.iter().any(|set| assumptions.iter().all(|a| set.contains(a)));
+                for order in [Order::Topological, Order::Activity] {
+                    match alone(&af, &assumptions, order, false, "test") {
+                        Some(extension) => {
+                            assert!(expected, "round {round}, {assumptions:?}, {order:?}: YES wrongly\n{af}");
+                            assert!(assumptions.iter().all(|a| extension.contains(a)) && af.is_stable(&extension),
+                                "round {round}, {assumptions:?}, {order:?}: {extension:?}\n{af}");
+                            yes += 1;
+                        }
+                        None => assert!(!expected, "round {round}, {assumptions:?}, {order:?}: NO wrongly\n{af}"),
+                    }
+                }
+            }
+        }
+        assert!(yes > 500, "too few YES answers ({yes})");
     }
 
     // The portfolio with slices of a conflict or two agrees with brute
