@@ -1,0 +1,394 @@
+//! Preferred semantics: SE-PR, and checking that an extension is preferred.
+//!
+//! A preferred extension is a maximal admissible set, equivalently a
+//! maximal complete extension. `se_pr` follows Algorithm 2 of the KR'26
+//! paper: it goes through the framework's strongly connected components,
+//! sources first, and settles each with a search confined to it.
+//! `grow_to_preferred` and `is_preferred` instead put one question to a
+//! complete-semantics `Solver` on the whole framework: is there a complete
+//! extension that contains a complete extension `e` and some argument
+//! outside it? It is asked with `e` as assumptions and the clause ``some
+//! argument that could join `e` is in'' (`could_join`), which `add_clause`
+//! makes every extension sought satisfy. Being a different algorithm,
+//! `is_preferred` checks `se_pr`.
+
+use std::collections::HashSet;
+use crate::af::AF;
+use crate::algorithms::lit::{Lit, Semantics};
+use crate::algorithms::scc::topological_components;
+use crate::algorithms::search::Solver;
+
+/// Solve SE-PR: return a preferred extension of `af` (there always is one).
+///
+/// Algorithm 2 of the paper. The extension starts as the grounded one,
+/// which is complete, and the framework still to be searched is what it
+/// neither contains nor attacks. Then, as long as something is left: take
+/// a source component C of the rest, and look for a non-empty complete
+/// extension of C alone. If there is none, C contributes nothing to any
+/// preferred extension (Lemma 1): it is dropped, and the arguments it
+/// attacks can no longer be defended against it, so they stay as
+/// self-attacking ones. If there is one, E, it is admissible in the rest,
+/// since all of its attackers lie in C; it joins the extension with every
+/// argument it then defends, and those and the arguments they attack leave
+/// the rest (Lemma 2). Every step makes the rest smaller, and what is
+/// collected is a preferred extension.
+///
+/// Only one search runs at a time, and only on a component: on crusti, a
+/// tree of components, a few hundred small searches instead of one large
+/// one. The components of the rest are found within the original ones:
+/// the rest only loses arguments and attacks, so an original component's
+/// remainder, once its ancestors are used up, has no attackers outside
+/// it, and a source component of the remainder is one of the rest. If
+/// `verbose`, prints the number of steps and searches to stderr.
+pub fn se_pr(af: &AF, verbose: bool) -> HashSet<usize> {
+    if std::env::var_os(GROW).is_some() {
+        return grow_to_preferred(af, verbose);
+    }
+    se_pr_counting(af, verbose).0
+}
+
+/// The environment variable that, when set, makes `se_pr` grow the
+/// grounded extension instead (`grow_to_preferred`), for comparing the two
+pub const GROW: &str = "ANANAS_PR_GROW";
+
+/// `se_pr`, also returning how many components gave arguments (Lemma 2)
+/// and how many were dropped (Lemma 1)
+fn se_pr_counting(af: &AF, verbose: bool) -> (HashSet<usize>, usize, usize) {
+    let mut rest = Rest::new(af);
+    let grounded: Vec<usize> = (0..af.argument_count()).filter(|&a| rest.defended(a)).collect();
+    rest.accept(grounded);
+    let components = topological_components(af);
+    let mut groups = vec![Vec::new(); components.iter().max().map_or(0, |&c| c + 1)];
+    for (a, &c) in components.iter().enumerate() {
+        groups[c].push(a);
+    }
+    let (mut accepted, mut dropped, mut decisions, mut conflicts) = (0, 0, 0, 0);
+    for group in &groups {
+        loop {
+            let remainder: Vec<usize> = group.iter().copied().filter(|&a| rest.alive[a]).collect();
+            if remainder.is_empty() {
+                break;
+            }
+            // A source component of the remainder: its arguments
+            // numbered 0 in topological order
+            let source: Vec<usize> = if remainder.len() == 1 {
+                remainder
+            } else {
+                let order = topological_components(&rest.induced(&remainder));
+                remainder.iter().zip(&order).filter(|&(_, &c)| c == 0).map(|(&a, _)| a).collect()
+            };
+            let candidates: Vec<Lit> = (0..source.len())
+                .filter(|&i| !rest.blocked[source[i]])
+                .map(Lit::In)
+                .collect();
+            let found = if candidates.is_empty() {
+                None
+            } else {
+                let sub = rest.induced(&source);
+                let mut solver = Solver::new(&sub, Semantics::Complete, false);
+                solver.add_clause(&candidates);
+                let found = solver.solve(&[]);
+                decisions += solver.stats().decisions;
+                conflicts += solver.stats().conflicts;
+                found
+            };
+            match found {
+                Some(extension) => {
+                    accepted += 1;
+                    rest.accept(extension.into_iter().map(|i| source[i]).collect());
+                }
+                None => {
+                    dropped += 1;
+                    rest.drop_component(&source);
+                }
+            }
+        }
+    }
+    if verbose {
+        eprintln!(
+            "[se_pr] {} arguments, {accepted} components gave arguments, {dropped} were dropped; \
+             searches: decisions={decisions} conflicts={conflicts}",
+            rest.extension.len()
+        );
+    }
+    (rest.extension.into_iter().collect(), accepted, dropped)
+}
+
+/// What `se_pr` has collected, and the framework still to be searched
+struct Rest<'a> {
+    af: &'a AF,
+    // The arguments of the rest: neither in the extension nor attacked by
+    // it, nor in a dropped component
+    alive: Vec<bool>,
+    // Arguments of the rest that can never join: self-attacking, or
+    // attacked by a dropped component
+    blocked: Vec<bool>,
+    // For each argument, how many of its attackers are in the rest
+    attackers_left: Vec<usize>,
+    extension: Vec<usize>,
+}
+
+impl<'a> Rest<'a> {
+    fn new(af: &'a AF) -> Rest<'a> {
+        let n = af.argument_count();
+        Rest {
+            af,
+            alive: vec![true; n],
+            blocked: (0..n).map(|a| af.attacks(a, a)).collect(),
+            attackers_left: (0..n).map(|a| af.attacker_count(a)).collect(),
+            extension: Vec::new(),
+        }
+    }
+
+    /// Whether `a` is in the rest, can join, and every attacker of it has
+    /// left the rest -- attacked by the extension, as nothing else removes
+    /// an attacker of an argument that is not blocked
+    fn defended(&self, a: usize) -> bool {
+        self.alive[a] && !self.blocked[a] && self.attackers_left[a] == 0
+    }
+
+    /// Add `members`, a set of the rest that is admissible in it, to the
+    /// extension, and with them every argument the extension then
+    /// defends; remove them and every argument they attack from the rest
+    fn accept(&mut self, members: Vec<usize>) {
+        let af = self.af;
+        let mut queue = members;
+        while let Some(m) = queue.pop() {
+            if !self.alive[m] {
+                continue;
+            }
+            self.alive[m] = false;
+            self.extension.push(m);
+            for &v in af.victims(m) {
+                if !self.alive[v] {
+                    continue;
+                }
+                self.alive[v] = false;
+                for &w in af.victims(v) {
+                    self.attackers_left[w] -= 1;
+                    if self.defended(w) {
+                        queue.push(w);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drop `component`, a source component of the rest with no non-empty
+    /// complete extension: the arguments it attacks stay, unable to join
+    fn drop_component(&mut self, component: &[usize]) {
+        let af = self.af;
+        for &c in component {
+            self.alive[c] = false;
+        }
+        for &c in component {
+            for &v in af.victims(c) {
+                self.attackers_left[v] -= 1;
+                if self.alive[v] {
+                    self.blocked[v] = true;
+                }
+            }
+        }
+    }
+
+    /// The rest restricted to `args`, which no other argument of the rest
+    /// attacks, in increasing order and numbered in that order; blocked
+    /// arguments attack themselves
+    fn induced(&self, args: &[usize]) -> AF {
+        let af = self.af;
+        let mut index = vec![usize::MAX; af.argument_count()];
+        for (i, &a) in args.iter().enumerate() {
+            index[a] = i;
+        }
+        let mut sub = AF::new(args.len());
+        for (i, &a) in args.iter().enumerate() {
+            for &v in af.victims(a) {
+                if index[v] != usize::MAX {
+                    sub.add_attack(i, index[v]);
+                }
+            }
+            if self.blocked[a] {
+                sub.add_attack(i, i);
+            }
+        }
+        sub
+    }
+}
+
+/// Solve SE-PR by growing: start from the grounded extension, the least
+/// complete one, and ask for a complete extension strictly containing the
+/// current one until there is none; the last one is preferred. One solver
+/// does all the rounds: its assumptions only grow, and each round's clause
+/// is satisfied by every later extension, so all it learned stays valid.
+/// If `verbose`, prints the number of rounds and the search diagnostics to
+/// stderr.
+pub fn grow_to_preferred(af: &AF, verbose: bool) -> HashSet<usize> {
+    let mut solver = Solver::new(af, Semantics::Complete, verbose);
+    let mut extension = solver.solve(&[]).expect("the grounded extension is complete");
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        let candidates = could_join(af, &extension);
+        if candidates.is_empty() {
+            break;
+        }
+        solver.add_clause(&candidates);
+        let mut assumptions: Vec<usize> = extension.iter().copied().collect();
+        assumptions.sort_unstable();
+        match solver.solve(&assumptions) {
+            Some(larger) => {
+                assert!(larger.len() > extension.len(), "the clause asks for a strictly larger extension");
+                extension = larger;
+            }
+            None => break,
+        }
+    }
+    if verbose {
+        eprintln!("[se_pr] grown in {rounds} rounds to {} arguments", extension.len());
+        eprintln!("[se_pr stats] {}", solver.stats());
+    }
+    extension
+}
+
+/// Whether `set` is a preferred extension of `af`: complete, and no
+/// complete extension contains it and more
+pub fn is_preferred(af: &AF, set: &HashSet<usize>) -> bool {
+    if !af.is_complete(set) {
+        return false;
+    }
+    let candidates = could_join(af, set);
+    if candidates.is_empty() {
+        return true;
+    }
+    let mut solver = Solver::new(af, Semantics::Complete, false);
+    solver.add_clause(&candidates);
+    let mut assumptions: Vec<usize> = set.iter().copied().collect();
+    assumptions.sort_unstable();
+    solver.solve(&assumptions).is_none()
+}
+
+/// `In(a)` for every argument `a` that a conflict-free superset of `set`
+/// could add: not in `set`, not attacking itself, and neither attacking
+/// nor attacked by a member of `set`. A complete extension strictly
+/// containing a complete extension `set` contains at least one of them.
+fn could_join(af: &AF, set: &HashSet<usize>) -> Vec<Lit> {
+    (0..af.argument_count())
+        .filter(|&a| !set.contains(&a) && !af.attacks(a, a) && !af.attacks_set(a, set) && !af.attacked_by_set(a, set))
+        .map(Lit::In)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::algorithms::random_af::{layered, random_af, Rng};
+
+    /// Every preferred extension of `af`, by brute force: the complete
+    /// extensions no other complete extension strictly contains
+    fn preferred_extensions(af: &AF) -> Vec<HashSet<usize>> {
+        let n = af.argument_count();
+        let complete: Vec<HashSet<usize>> = (0..1u32 << n)
+            .map(|bits| (0..n).filter(|&a| bits & (1 << a) != 0).collect::<HashSet<usize>>())
+            .filter(|set| af.is_complete(set))
+            .collect();
+        complete.iter()
+            .filter(|s| !complete.iter().any(|t| t.len() > s.len() && s.is_subset(t)))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn test_se_pr_matches_brute_force() {
+        let mut rng = Rng::new(34);
+        let (mut accepted, mut dropped) = (0, 0);
+        for round in 0..1000 {
+            let n = 2 + rng.below(11);
+            let percent = [10, 20, 35, 50][rng.below(4)];
+            let af = random_af(&mut rng, n, percent);
+            let (found, a, d) = se_pr_counting(&af, false);
+            assert!(preferred_extensions(&af).contains(&found), "round {round}: {found:?} is not preferred\n{af}");
+            accepted += a;
+            dropped += d;
+        }
+        assert!(accepted > 300 && dropped > 300, "too few steps: {accepted} components accepted, {dropped} dropped");
+    }
+
+    // Frameworks of several components, each with cycles, where the
+    // components' remainders split up and are searched again
+    #[test]
+    fn test_se_pr_layered() {
+        let mut rng = Rng::new(35);
+        let (mut accepted, mut dropped, mut several) = (0, 0, 0);
+        for round in 0..300 {
+            let k = 2 + rng.below(5);
+            let size = 3 + rng.below(8);
+            let (inner, cross) = (5 + rng.below(30), 1 + rng.below(10));
+            let af = layered(&mut rng, k, size, inner, cross);
+            let (found, a, d) = se_pr_counting(&af, false);
+            assert!(is_preferred(&af, &found), "round {round}: {found:?}\n{af}");
+            if af.argument_count() <= 16 {
+                assert!(preferred_extensions(&af).contains(&found), "round {round}: {found:?}\n{af}");
+            }
+            accepted += a;
+            dropped += d;
+            several += (a + d > k) as usize;
+        }
+        assert!(accepted > 200 && dropped > 200 && several > 50,
+            "too few steps: {accepted} accepted, {dropped} dropped, {several} with remainders searched again");
+    }
+
+    #[test]
+    fn test_grow_to_preferred_matches_brute_force() {
+        let mut rng = Rng::new(31);
+        let mut grown = 0;
+        for round in 0..600 {
+            let n = 2 + rng.below(11);
+            let percent = [10, 20, 35, 50][rng.below(4)];
+            let af = random_af(&mut rng, n, percent);
+            let preferred = preferred_extensions(&af);
+            let found = grow_to_preferred(&af, false);
+            assert!(preferred.contains(&found), "round {round}: {found:?} is not preferred\n{af}");
+            let grounded = Solver::new(&af, Semantics::Complete, false).solve(&[]).unwrap();
+            grown += (found != grounded) as usize;
+        }
+        assert!(grown > 200, "too few frameworks whose preferred extension is larger than the grounded one ({grown})");
+    }
+
+    #[test]
+    fn test_is_preferred_matches_brute_force() {
+        let mut rng = Rng::new(32);
+        let (mut yes, mut no_complete) = (0, 0);
+        for round in 0..400 {
+            let n = 2 + rng.below(10);
+            let percent = [10, 20, 35][rng.below(3)];
+            let af = random_af(&mut rng, n, percent);
+            let preferred = preferred_extensions(&af);
+            for bits in 0..1u32 << n {
+                let set: HashSet<usize> = (0..n).filter(|&a| bits & (1 << a) != 0).collect();
+                let expected = preferred.contains(&set);
+                assert_eq!(is_preferred(&af, &set), expected, "round {round}: {set:?}\n{af}");
+                yes += expected as usize;
+                no_complete += (!expected && af.is_complete(&set)) as usize;
+            }
+        }
+        assert!(yes > 400 && no_complete > 100, "too few cases: {yes} preferred, {no_complete} complete but not preferred");
+    }
+
+    // On frameworks of several components the growing takes several
+    // rounds, with learned clauses carried from round to round
+    #[test]
+    fn test_grow_to_preferred_layered() {
+        let mut rng = Rng::new(33);
+        for round in 0..200 {
+            let k = 2 + rng.below(4);
+            let size = 4 + rng.below(6);
+            let (inner, cross) = (2 + rng.below(9), 1 + rng.below(6));
+            let af = layered(&mut rng, k, size, inner, cross);
+            let found = grow_to_preferred(&af, false);
+            assert!(is_preferred(&af, &found), "round {round}: {found:?}\n{af}");
+            if af.argument_count() <= 16 {
+                assert!(preferred_extensions(&af).contains(&found), "round {round}: {found:?}\n{af}");
+            }
+        }
+    }
+}

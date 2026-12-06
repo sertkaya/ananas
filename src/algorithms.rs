@@ -9,5 +9,6 @@ mod node;
 mod random_af;
 mod scc;
 mod search;
+pub mod preferred;
 pub mod stable;
 mod stats;

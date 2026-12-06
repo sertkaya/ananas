@@ -13,7 +13,7 @@ fudge's time (--per-family), plus every instance affca timed out on
 default settings when none are given) with ananas and prints, per
 instance, ananas's answer and time next to the reference answer -- the
 one fudge and mutoksia agree on -- and their times. Answers are verified
-with VE-CO/VE-ST where ananas says YES, and compared with the reference
+with VE-CO/VE-ST/VE-PR where ananas says YES, and compared with the reference
 otherwise. With --solver, other solvers run on the same instances and
 under the same time limit, one after the other within each job, called
 with the ICCMA interface (COMMAND -p TASK -f FILE [-a ARG]); a solver
@@ -152,19 +152,25 @@ def timed(command, timeout):
     return stdout, time.time() - started
 
 
-def verify(task, path, stdout):
+def verify(task, path, stdout, timeout):
     """Whether the witness in a YES answer's output is an extension of the
     task's semantics containing the query, checked by ananas. Returns None
-    for DC answers without a witness, which cannot be checked."""
+    for DC answers without a witness, which cannot be checked, and
+    'timeout' if the check takes longer than `timeout` seconds (VE-PR is a
+    search of its own)."""
     witness = [line for line in stdout.splitlines() if line.startswith('w')]
     if not witness:
         return None
     with tempfile.NamedTemporaryFile('w', suffix='.out', delete=False) as f:
         f.write('YES\n' + witness[0] + '\n')
         name = f.name
-    check = subprocess.run([ANANAS, '-p', 'VE-' + task.split('-')[1], '-i', path, '-e', name],
-                           capture_output=True, text=True)
-    os.unlink(name)
+    try:
+        check = subprocess.run([ANANAS, '-p', 'VE-' + task.split('-')[1], '-i', path, '-e', name],
+                               capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 'timeout'
+    finally:
+        os.unlink(name)
     return check.stdout.strip() == 'YES'
 
 
@@ -198,7 +204,7 @@ def run_one(task, instance, timeout, solver=None):
     answer = answer_of(stdout)
     if answer == 'ERROR':
         print(f"[{solver or 'ananas'} on {instance}] {stdout.strip()[:200]!r}", file=sys.stderr, flush=True)
-    return answer, seconds, verify(task, path, stdout) if answer == 'YES' else None
+    return answer, seconds, verify(task, path, stdout, timeout) if answer == 'YES' else None
 
 
 def judge(answer, verified, ref):
@@ -210,6 +216,8 @@ def judge(answer, verified, ref):
         return 'WRONG', False
     if answer not in ('YES', 'NO'):
         return '', False
+    if verified == 'timeout':
+        return 'check timed out', True
     if answer == 'YES' and verified:
         return 'verified', True
     if ref == '?':

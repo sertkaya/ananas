@@ -7,6 +7,9 @@
 //! the level where that clause becomes unit, and asserts it. The learned
 //! clauses hold for every extension containing the assumptions, so a solver
 //! can be asked again with a larger set of assumptions and keep them.
+//! Clauses can also be given, ones every extension sought must satisfy,
+//! such as ``some argument outside this set is in'' when looking for a
+//! larger extension; they too hold for every later call.
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -87,6 +90,14 @@ pub struct Solver<'a> {
     // The decisions themselves, for the tests to check the trace against
     #[cfg(test)]
     decisions: Vec<Lit>,
+    // The clauses given by `add_clause` that are not yet satisfied at level
+    // 0, each with the position of the literal that satisfied it when last
+    // looked at: under complete semantics the search must make them true
+    // itself (see `decide`)
+    required: Vec<(Vec<Lit>, usize)>,
+    // Whether a given clause has been falsified at level 0, leaving no
+    // extension
+    refuted: bool,
 }
 
 // FNV-1a over 64 bits: the trace's start and multiplier
@@ -164,6 +175,17 @@ fn by_group(order: &[usize], group: &[usize]) -> Vec<usize> {
     sorted
 }
 
+/// Whether `lit`, an `In` or `Out` literal, is true or false in `node`, or
+/// `None` while its argument is undecided
+fn lit_value(node: &Node, lit: Lit) -> Option<bool> {
+    match (lit, node.value(lit.arg())) {
+        (_, Value::Undecided) => None,
+        (Lit::In(_), value) => Some(value == Value::In),
+        (Lit::Out(_), value) => Some(value == Value::Out),
+        (Lit::Def(_), _) => unreachable!("clauses have no Def literals"),
+    }
+}
+
 // How many arguments as active as the best candidate `decide` pops before
 // it turns to scanning the targets' attackers instead
 const TIES_POPPED: usize = 16;
@@ -222,7 +244,50 @@ impl<'a> Solver<'a> {
             trace: TRACE_BASIS,
             #[cfg(test)]
             decisions: Vec::new(),
+            required: Vec::new(),
+            refuted: false,
         }
+    }
+
+    /// Require every extension sought, in this call and all later ones, to
+    /// satisfy the clause `literals`, a disjunction of `In` and `Out`
+    /// literals. The clause is added at level 0: literals false there are
+    /// dropped, as they stay false, and a clause true there is not needed.
+    /// It is stored with the learned clauses, so that it propagates and
+    /// takes part in conflict analysis like them, but is never deleted.
+    pub fn add_clause(&mut self, literals: &[Lit]) {
+        self.suspended = None;
+        self.backtrack(0);
+        if self.refuted {
+            return;
+        }
+        let mut open = Vec::new();
+        for &lit in literals {
+            match lit_value(&self.node, lit) {
+                Some(true) => return,
+                Some(false) => {}
+                None if open.contains(&lit) => {}
+                None => open.push(lit),
+            }
+        }
+        match open.len() {
+            0 => self.refuted = true,
+            1 => {
+                // A unit: asserted at level 0 for good, like a learned one
+                let idx = self.node.clauses_mut().add_clause(open.clone(), 0);
+                let result = assign_literal(open[0], Reason::Clause(idx), &mut self.node)
+                    .and_then(|()| self.propagate());
+                if result.is_err() {
+                    self.refuted = true;
+                }
+            }
+            _ => {
+                // LBD 0: a glue clause, which reduction keeps
+                self.node.clauses_mut().add_clause(open.clone(), 0);
+                self.required.push((open, 0));
+            }
+        }
+        self.stats.clauses = self.node.clauses().live_count();
     }
 
     /// Delete the less promising half of the learned clauses: the ones
@@ -344,6 +409,9 @@ impl<'a> Solver<'a> {
     /// clauses, activities and phases.
     pub fn solve_limited(&mut self, assumptions: &[usize], budget: usize) -> Outcome {
         let af = self.af;
+        if self.refuted {
+            return Outcome::NoExtension;
+        }
         let started_at = Instant::now();
         let stop_at = self.stats.work.saturating_add(budget);
         let mut result = match self.suspended.take() {
@@ -545,10 +613,17 @@ impl<'a> Solver<'a> {
     /// does. (On SE-ST st_542, 562s without phases, 60s with. Saving the
     /// phases for the decisions on attackers of targets too was much worse:
     /// most decisions turned out.)
+    ///
+    /// Under complete semantics, once no target is left, the set is a
+    /// complete extension, and the search would stop there, unless a given
+    /// clause is not yet satisfied: then one of its undecided literals is
+    /// decided, the most active (see `unsatisfied_required`). Under stable
+    /// semantics every argument gets decided, and propagation sees to the
+    /// given clauses.
     fn decide(&mut self) -> Option<Lit> {
         if self.node.targets().is_empty() {
             return match self.node.semantics() {
-                Semantics::Complete => None,
+                Semantics::Complete => self.unsatisfied_required(),
                 Semantics::Stable => self.most_active_undecided().map(|a| match self.phase[a] {
                     Value::Out if self.save_phases => Lit::Out(a),
                     _ => Lit::In(a),
@@ -704,6 +779,35 @@ impl<'a> Solver<'a> {
         popped.clear();
         self.popped = popped;
         best
+    }
+
+    /// A literal to decide for a given clause that is not satisfied yet:
+    /// its most active undecided literal, the first among equals; `None`
+    /// if every given clause is satisfied. A clause not satisfied has at
+    /// least two undecided literals, since propagation has run. Each clause
+    /// remembers the literal that last satisfied it, which is looked at
+    /// first.
+    fn unsatisfied_required(&mut self) -> Option<Lit> {
+        let node = &self.node;
+        for (clause, witness) in &mut self.required {
+            if lit_value(node, clause[*witness]) == Some(true) {
+                continue;
+            }
+            if let Some(k) = clause.iter().position(|&l| lit_value(node, l) == Some(true)) {
+                *witness = k;
+                continue;
+            }
+            let mut best: Option<Lit> = None;
+            for &lit in clause.iter() {
+                if lit_value(node, lit).is_none()
+                    && best.is_none_or(|b| self.activity.of(lit.arg()) > self.activity.of(b.arg()))
+                {
+                    best = Some(lit);
+                }
+            }
+            return Some(best.expect("a clause not satisfied after propagation has an undecided literal"));
+        }
+        None
     }
 
     /// Backtrack to `level`, putting the arguments that become undecided
@@ -863,6 +967,72 @@ mod tests {
         }
         assert!(out_decisions > 500, "too few decisions put an argument out ({out_decisions})");
         assert!(answers[0] > 100 && answers[1] > 50, "answers too one-sided: {answers:?}");
+    }
+
+    // Given clauses, with In and Out literals, added between calls with
+    // growing assumptions, under both semantics, with and without frequent
+    // restarts and reductions: the search finds an extension containing the
+    // assumptions and satisfying every clause given so far exactly when
+    // brute force does. Under complete semantics the least complete
+    // extension often fails a clause, and the search has to decide for it.
+    #[test]
+    fn test_given_clauses_match_brute_force() {
+        let mut rng = Rng::new(41);
+        let (mut yes, mut no, mut decided_for) = (0, 0, 0);
+        for round in 0..1000 {
+            let n = 2 + rng.below(9);
+            let percent = [10, 20, 35][rng.below(3)];
+            let af = random_af(&mut rng, n, percent);
+            let semantics = [Semantics::Complete, Semantics::Complete, Semantics::Stable][rng.below(3)];
+            let extensions: Vec<HashSet<usize>> = (0..1u32 << n)
+                .map(|bits| (0..n).filter(|&a| bits & (1 << a) != 0).collect::<HashSet<usize>>())
+                .filter(|set| match semantics {
+                    Semantics::Complete => af.is_complete(set),
+                    Semantics::Stable => af.is_stable(set),
+                })
+                .collect();
+            let mut solver = Solver::new(&af, semantics, false);
+            if rng.below(2) == 1 {
+                solver.set_restart_unit(1);
+                solver.set_first_reduction(2);
+            }
+            let (mut assumed, mut clauses): (Vec<usize>, Vec<Vec<Lit>>) = (Vec::new(), Vec::new());
+            let satisfies = |set: &HashSet<usize>, clause: &[Lit]| clause.iter().any(|&l| match l {
+                Lit::In(a) => set.contains(&a),
+                _ => !set.contains(&l.arg()),
+            });
+            for _ in 0..4 {
+                if rng.below(3) == 0 {
+                    assumed.push(rng.below(n));
+                }
+                let clause: Vec<Lit> = (0..1 + rng.below(4))
+                    .map(|_| if rng.below(4) == 0 { Lit::Out(rng.below(n)) } else { Lit::In(rng.below(n)) })
+                    .collect();
+                solver.add_clause(&clause);
+                clauses.push(clause);
+                let expected = extensions.iter()
+                    .any(|e| assumed.iter().all(|a| e.contains(a)) && clauses.iter().all(|c| satisfies(e, c)));
+                match solver.solve(&assumed) {
+                    Some(extension) => {
+                        assert!(expected, "round {round}, {assumed:?}, {clauses:?}: YES wrongly\n{af}");
+                        assert!(extensions.contains(&extension) && assumed.iter().all(|a| extension.contains(a))
+                            && clauses.iter().all(|c| satisfies(&extension, c)),
+                            "round {round}, {assumed:?}, {clauses:?}: {extension:?}\n{af}");
+                        yes += 1;
+                        if semantics == Semantics::Complete {
+                            let least = Solver::new(&af, semantics, false).solve(&assumed).unwrap();
+                            decided_for += !clauses.iter().all(|c| satisfies(&least, c)) as usize;
+                        }
+                    }
+                    None => {
+                        assert!(!expected, "round {round}, {assumed:?}, {clauses:?}: NO wrongly\n{af}");
+                        no += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(yes > 600 && no > 300 && decided_for > 80, "too few cases: {yes} YES, {no} NO, {decided_for} decided for a clause");
     }
 
     // A search given a little work at a time, resumed every time it runs

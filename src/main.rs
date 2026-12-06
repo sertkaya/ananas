@@ -8,6 +8,7 @@ mod io;
 
 use std::collections::HashSet;
 use crate::algorithms::complete::dc_co;
+use crate::algorithms::preferred::{is_preferred, se_pr};
 use crate::algorithms::stable::{dc_st, se_st};
 use crate::io::af_parser::read_af;
 
@@ -27,6 +28,9 @@ enum Problem {
     /// Verify that a given extension is stable
     #[value(name = "VE-ST")]
     VeSt,
+    /// Verify that a given extension is preferred
+    #[value(name = "VE-PR")]
+    VePr,
 }
 
 #[derive(Parser)]
@@ -52,13 +56,14 @@ struct Params {
     /// Path to a file containing the extension to verify, in ICCMA solver
     /// output format: a first line "YES", then a second line "w " followed
     /// by a blank-separated list of argument ids (1-indexed, as in the
-    /// input file); required for VE-CO and VE-ST
+    /// input file); required for VE-CO, VE-ST and VE-PR
     #[arg(
         short = 'e',
         long = "extension",
         value_name = "FILE",
         required_if_eq("problem", "VE-CO"),
-        required_if_eq("problem", "VE-ST")
+        required_if_eq("problem", "VE-ST"),
+        required_if_eq("problem", "VE-PR")
     )]
     extension: Option<std::path::PathBuf>,
 
@@ -119,9 +124,14 @@ fn main() -> std::io::Result<()> {
             print_extension(result);
         }
         Problem::SePr => {
-            unimplemented!("SE-PR is not yet implemented");
+            let solve_timer = ExecutionTime::start();
+            let result = se_pr(&af, params.verbose);
+            if params.verbose {
+                println!("Solving time: {}", solve_timer.get_elapsed_time());
+            }
+            print_extension(Some(result));
         }
-        Problem::VeCo | Problem::VeSt => {
+        Problem::VeCo | Problem::VeSt | Problem::VePr => {
             let extension_file = params.extension.unwrap();
             let content = std::fs::read_to_string(extension_file)?;
             let mut lines = content.lines();
@@ -151,6 +161,7 @@ fn main() -> std::io::Result<()> {
             let result = match params.problem {
                 Problem::VeCo => af.is_complete(&set),
                 Problem::VeSt => af.is_stable(&set),
+                Problem::VePr => is_preferred(&af, &set),
                 _ => unreachable!(),
             };
             println!("{}", if result { "YES" } else { "NO" });
