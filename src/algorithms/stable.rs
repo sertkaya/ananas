@@ -19,17 +19,23 @@ pub fn se_st(af: &AF, verbose: bool) -> Option<HashSet<usize>> {
     stable(af, &[], verbose, "se_st")
 }
 
-/// The environment variable that, when set, replaces the portfolio by the
-/// topological search alone, for comparing the two
-pub const NO_PORTFOLIO: &str = "ANANAS_NO_PORTFOLIO";
+/// The environment variable that, when set, brings back the portfolio of
+/// both orders in place of the topological search alone
+pub const PORTFOLIO: &str = "ANANAS_PORTFOLIO";
 
-/// Find a stable extension containing `assumptions`, with the portfolio
-/// or, if `NO_PORTFOLIO` is set, with the topological search alone
+/// Find a stable extension containing `assumptions` with the topological
+/// search alone or, if `PORTFOLIO` is set, with the portfolio. The
+/// portfolio paid off only where the activity order happens to be much
+/// faster, and which queries those are changed when the frameworks were
+/// renumbered at random. On the whole of ICCMA'25 and ICCMA'23, DC-ST and
+/// SE-ST, the topological search alone solved one query fewer (1244 of
+/// 2604), with 1.8% less PAR2 and 4-34% less time on the queries both
+/// solved: the portfolio spends half its turns on the losing search.
 fn stable(af: &AF, assumptions: &[usize], verbose: bool, name: &str) -> Option<HashSet<usize>> {
-    if std::env::var_os(NO_PORTFOLIO).is_some() {
-        alone(af, assumptions, Order::Topological, verbose, name)
-    } else {
+    if std::env::var_os(PORTFOLIO).is_some() {
         portfolio(af, assumptions, SLICE, Order::Topological, verbose, name).answer
+    } else {
+        alone(af, assumptions, Order::Topological, verbose, name)
     }
 }
 
@@ -76,10 +82,13 @@ fn coincide(a: &Solver, b: &Solver) -> bool {
 /// in the framework the second -- and mixing them in one search spoiled
 /// both. As separate searches, each with its own clauses, activities and
 /// phases, resumed where it stopped, the pair costs at most about twice
-/// the faster one.
+/// the faster one. Since twice the faster one was more, over the whole
+/// benchmarks, than the topological search alone, it runs only with
+/// `PORTFOLIO` set (see `stable`); it stays for comparison and for a
+/// variant with one thread per order.
 ///
 /// The search in order `first` takes the first turn, so that queries it
-/// settles within one turn never start the other one; the problems start
+/// settles within one turn never start the other one; `stable` starts
 /// with the topological search. Each turn gets `slice` units of
 /// propagation work: work, not conflicts, because a conflict can cost one
 /// order twice what it costs the other. A search suspended at the end of
@@ -247,8 +256,7 @@ mod tests {
         af
     }
 
-    // A single search, in either order, as with ANANAS_NO_PORTFOLIO,
-    // agrees with brute force
+    // A single search, in either order, agrees with brute force
     #[test]
     fn test_alone_matches_brute_force() {
         let mut rng = Rng::new(23);
