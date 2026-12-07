@@ -41,7 +41,8 @@ files and will grow into a solver for argumentation semantics (e.g. computing ex
   - `search.rs` — `Solver::new(af, semantics, verbose).solve(assumptions)`: the CDCL loop and
     decision heuristic, shared by all problems; learned clauses stay valid as assumptions grow.
   - `complete.rs` (`dc_co`), `stable.rs` (`dc_st`, `se_st`) — thin wrappers over `Solver`.
-  - `preferred.rs` — SE-PR (`grow_to_preferred`) and `is_preferred` (VE-PR), via
+  - `preferred.rs` — SE-PR (`se_pr`: Algorithm 2 of the paper, component by component;
+    `grow_to_preferred` with `ANANAS_PR_GROW`) and `is_preferred` (VE-PR), via
     `Solver::add_clause`: clauses every extension sought must satisfy.
   - `stats.rs` — verbose diagnostics. `random_af.rs` — seeded random AFs for property tests.
 - Tests are property tests against brute-force enumeration (`is_complete`/`is_stable`) on random

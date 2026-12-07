@@ -13,6 +13,7 @@
 //! `is_preferred` checks `se_pr`.
 
 use std::collections::HashSet;
+use std::time::Instant;
 use crate::af::AF;
 use crate::algorithms::lit::{Lit, Semantics};
 use crate::algorithms::scc::topological_components;
@@ -39,13 +40,17 @@ use crate::algorithms::search::Solver;
 /// the rest only loses arguments and attacks, so an original component's
 /// remainder, once its ancestors are used up, has no attackers outside
 /// it, and a source component of the remainder is one of the rest. If
-/// `verbose`, prints the number of steps and searches to stderr.
+/// `verbose`, prints each search on a component of at least `LOGGED`
+/// arguments and the totals to stderr.
 pub fn se_pr(af: &AF, verbose: bool) -> HashSet<usize> {
     if std::env::var_os(GROW).is_some() {
         return grow_to_preferred(af, verbose);
     }
     se_pr_counting(af, verbose).0
 }
+
+// The smallest component whose search `se_pr` reports when verbose
+const LOGGED: usize = 20;
 
 /// The environment variable that, when set, makes `se_pr` grow the
 /// grounded extension instead (`grow_to_preferred`), for comparing the two
@@ -63,6 +68,7 @@ fn se_pr_counting(af: &AF, verbose: bool) -> (HashSet<usize>, usize, usize) {
         groups[c].push(a);
     }
     let (mut accepted, mut dropped, mut decisions, mut conflicts) = (0, 0, 0, 0);
+    let started = Instant::now();
     for group in &groups {
         loop {
             let remainder: Vec<usize> = group.iter().copied().filter(|&a| rest.alive[a]).collect();
@@ -90,6 +96,17 @@ fn se_pr_counting(af: &AF, verbose: bool) -> (HashSet<usize>, usize, usize) {
                 let found = solver.solve(&[]);
                 decisions += solver.stats().decisions;
                 conflicts += solver.stats().conflicts;
+                if verbose && source.len() >= LOGGED {
+                    eprintln!(
+                        "[se_pr step] t={:.1}s component of {} (of {} left in its group): {} decisions={} conflicts={}",
+                        started.elapsed().as_secs_f64(),
+                        source.len(),
+                        group.iter().filter(|&&a| rest.alive[a]).count(),
+                        found.as_ref().map_or("none".to_string(), |e| format!("accepted {}", e.len())),
+                        solver.stats().decisions,
+                        solver.stats().conflicts
+                    );
+                }
                 found
             };
             match found {
@@ -235,7 +252,16 @@ pub fn grow_to_preferred(af: &AF, verbose: bool) -> HashSet<usize> {
         solver.add_clause(&candidates);
         let mut assumptions: Vec<usize> = extension.iter().copied().collect();
         assumptions.sort_unstable();
-        match solver.solve(&assumptions) {
+        let found = solver.solve(&assumptions);
+        if verbose {
+            eprintln!(
+                "[se_pr round] {rounds}: {} -> {} conflicts so far={}",
+                extension.len(),
+                found.as_ref().map_or("none".to_string(), |e| e.len().to_string()),
+                solver.stats().conflicts
+            );
+        }
+        match found {
             Some(larger) => {
                 assert!(larger.len() > extension.len(), "the clause asks for a strictly larger extension");
                 extension = larger;
