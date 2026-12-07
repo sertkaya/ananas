@@ -8,7 +8,7 @@ mod io;
 
 use std::collections::HashSet;
 use crate::algorithms::complete::dc_co;
-use crate::algorithms::preferred::{is_preferred, se_pr};
+use crate::algorithms::preferred::{ds_pr, is_preferred, se_pr};
 use crate::algorithms::stable::{dc_st, ds_st, se_st};
 use crate::io::af_parser::read_af;
 
@@ -18,6 +18,8 @@ enum Problem {
     DcCo,
     #[value(name = "DC-ST")]
     DcSt,
+    #[value(name = "DS-PR")]
+    DsPr,
     #[value(name = "DS-ST")]
     DsSt,
     #[value(name = "SE-ST")]
@@ -46,12 +48,13 @@ struct Params {
     problem: Problem,
 
     /// The argument to decide credulous acceptance for (1-indexed, as in
-    /// the input file); required for DC-CO, DC-ST and DS-ST
+    /// the input file); required for DC-CO, DC-ST, DS-PR and DS-ST
     #[arg(
         short = 'a',
         long = "argument",
         required_if_eq("problem", "DC-CO"),
         required_if_eq("problem", "DC-ST"),
+        required_if_eq("problem", "DS-PR"),
         required_if_eq("problem", "DS-ST")
     )]
     argument: Option<usize>,
@@ -121,13 +124,17 @@ fn main() -> std::io::Result<()> {
     }
 
     match params.problem {
-        Problem::DsSt => {
+        Problem::DsPr | Problem::DsSt => {
             let argument = match params.argument {
                 Some(0) | None => panic!("Argument id must be >= 1"),
                 Some(arg) => arg - 1,
             };
             let solve_timer = ExecutionTime::start();
-            let result = ds_st(&af, argument, params.verbose);
+            let result = match params.problem {
+                Problem::DsPr => ds_pr(&af, argument, params.verbose),
+                Problem::DsSt => ds_st(&af, argument, params.verbose),
+                _ => unreachable!(),
+            };
             if params.verbose {
                 println!("Solving time: {}", solve_timer.get_elapsed_time());
             }

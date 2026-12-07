@@ -241,7 +241,21 @@ impl<'a> Rest<'a> {
 /// stderr.
 pub fn grow_to_preferred(af: &AF, verbose: bool) -> HashSet<usize> {
     let mut solver = Solver::new(af, Semantics::Complete, verbose);
-    let mut extension = solver.solve(&[]).expect("the grounded extension is complete");
+    let grounded = solver.solve(&[]).expect("the grounded extension is complete");
+    let (extension, rounds) = grow(&mut solver, af, grounded, verbose);
+    if verbose {
+        eprintln!("[se_pr] grown in {rounds} rounds to {} arguments", extension.len());
+        eprintln!("[se_pr stats] {}", solver.stats());
+    }
+    extension
+}
+
+/// Grow `extension`, a complete extension satisfying `solver`'s clauses, to
+/// one no complete extension satisfying them strictly contains, asking
+/// `solver` round by round for a larger one. Returns it and the number of
+/// rounds. The solver's assumptions grow, and each round's clause holds for
+/// every later extension, so it keeps all it learns.
+fn grow(solver: &mut Solver, af: &AF, mut extension: HashSet<usize>, verbose: bool) -> (HashSet<usize>, usize) {
     let mut rounds = 0;
     loop {
         rounds += 1;
@@ -269,11 +283,58 @@ pub fn grow_to_preferred(af: &AF, verbose: bool) -> HashSet<usize> {
             None => break,
         }
     }
-    if verbose {
-        eprintln!("[se_pr] grown in {rounds} rounds to {} arguments", extension.len());
-        eprintln!("[se_pr stats] {}", solver.stats());
+    (extension, rounds)
+}
+
+/// Decide DS-PR: is `arg` skeptically accepted with respect to the
+/// preferred semantics, in every preferred extension of `af`? Returns a
+/// preferred extension without `arg` if there is one -- the answer NO, with
+/// its counterexample -- and `None` if there is none.
+///
+/// A loop of guesses and checks. Guess a complete extension without `arg`
+/// that no earlier round has ruled out, and grow it as far as it goes
+/// without `arg`, to `maximal`; check whether a complete extension contains
+/// `maximal` and `arg`. If none does, `maximal` is preferred: the answer is
+/// NO. If one does, every preferred extension above `maximal` contains
+/// `arg`, and so `maximal` and all its subsets are ruled out, by the clause
+/// ``some argument outside `maximal` is in''. When there is nothing left to
+/// guess, the answer is YES. A preferred extension without `arg` is never
+/// ruled out, being a subset of no `maximal` that is not itself preferred;
+/// and each round rules out a new set, so the loop ends. If `verbose`,
+/// prints each round to stderr.
+pub fn ds_pr(af: &AF, arg: usize, verbose: bool) -> Option<HashSet<usize>> {
+    let mut guesses = Solver::new(af, Semantics::Complete, false);
+    guesses.add_clause(&[Lit::Out(arg)]);
+    let mut round = 0;
+    while let Some(guess) = guesses.solve(&[]) {
+        round += 1;
+        let mut without = Solver::new(af, Semantics::Complete, false);
+        without.add_clause(&[Lit::Out(arg)]);
+        let (maximal, steps) = grow(&mut without, af, guess, false);
+        let mut with: Vec<usize> = maximal.iter().copied().collect();
+        with.sort_unstable();
+        with.push(arg);
+        let above = Solver::new(af, Semantics::Complete, false).solve(&with);
+        if verbose {
+            eprintln!(
+                "[ds_pr round] {round}: grown in {steps} steps to {} arguments without the query; {}",
+                maximal.len(),
+                if above.is_some() { "an extension above contains it, ruled out" } else { "preferred" }
+            );
+        }
+        if above.is_none() {
+            return Some(maximal);
+        }
+        let outside: Vec<Lit> = (0..af.argument_count())
+            .filter(|&x| !maximal.contains(&x) && !af.attacks(x, x))
+            .map(Lit::In)
+            .collect();
+        guesses.add_clause(&outside);
     }
-    extension
+    if verbose {
+        eprintln!("[ds_pr] skeptically accepted after {round} rounds");
+    }
+    None
 }
 
 /// Whether `set` is a preferred extension of `af`: complete, and no
@@ -361,6 +422,70 @@ mod tests {
         }
         assert!(accepted > 200 && dropped > 200 && several > 50,
             "too few steps: {accepted} accepted, {dropped} dropped, {several} with remainders searched again");
+    }
+
+    #[test]
+    fn test_ds_pr_matches_brute_force() {
+        let mut rng = Rng::new(61);
+        let (mut accepted, mut counterexamples, mut ruled_out) = (0, 0, 0);
+        for round in 0..500 {
+            let n = 2 + rng.below(10);
+            let percent = [10, 20, 35, 50][rng.below(4)];
+            let af = random_af(&mut rng, n, percent);
+            let preferred = preferred_extensions(&af);
+            for arg in 0..n {
+                let expected = preferred.iter().all(|set| set.contains(&arg));
+                match ds_pr(&af, arg, false) {
+                    Some(counterexample) => {
+                        assert!(!expected, "round {round}, arg {arg}: NO, but every preferred extension contains it\n{af}");
+                        assert!(preferred.contains(&counterexample) && !counterexample.contains(&arg),
+                            "round {round}, arg {arg}: {counterexample:?} is no counterexample\n{af}");
+                        counterexamples += 1;
+                    }
+                    None => {
+                        assert!(expected, "round {round}, arg {arg}: YES, but {:?} is preferred without it\n{af}",
+                            preferred.iter().find(|s| !s.contains(&arg)));
+                        accepted += 1;
+                    }
+                }
+                // Cases needing a second round: some complete extension
+                // without arg lies only below preferred ones with it
+                let below_only = Solver::new(&af, Semantics::Complete, false).solve(&[]).unwrap();
+                ruled_out += (!below_only.contains(&arg) && expected) as usize;
+            }
+        }
+        assert!(accepted > 300 && counterexamples > 300 && ruled_out > 100,
+            "too few cases: {accepted} accepted, {counterexamples} counterexamples, {ruled_out} with a guess ruled out");
+    }
+
+    // Frameworks of several components, where a guess is often ruled out
+    // and the loop goes round more than once
+    #[test]
+    fn test_ds_pr_layered() {
+        let mut rng = Rng::new(62);
+        let mut answers = [0, 0];
+        for round in 0..300 {
+            // At most 15 arguments, for the brute force
+            let k = 2 + rng.below(2);
+            let size = 3 + rng.below(3);
+            let (inner, cross) = (5 + rng.below(25), 2 + rng.below(10));
+            let af = layered(&mut rng, k, size, inner, cross);
+            let arg = rng.below(af.argument_count());
+            let preferred = preferred_extensions(&af);
+            let expected = preferred.iter().all(|set| set.contains(&arg));
+            match ds_pr(&af, arg, false) {
+                Some(counterexample) => {
+                    assert!(!expected && preferred.contains(&counterexample) && !counterexample.contains(&arg),
+                        "round {round}, arg {arg}: {counterexample:?}\n{af}");
+                    answers[0] += 1;
+                }
+                None => {
+                    assert!(expected, "round {round}, arg {arg}: YES wrongly\n{af}");
+                    answers[1] += 1;
+                }
+            }
+        }
+        assert!(answers[0] > 50 && answers[1] > 50, "answers too one-sided: {answers:?}");
     }
 
     #[test]
