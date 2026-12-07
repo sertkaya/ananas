@@ -152,15 +152,21 @@ def timed(command, timeout):
     return stdout, time.time() - started
 
 
-def verify(task, path, stdout, timeout):
-    """Whether the witness in a YES answer's output is an extension of the
-    task's semantics containing the query, checked by ananas. Returns None
-    for DC answers without a witness, which cannot be checked, and
-    'timeout' if the check takes longer than `timeout` seconds (VE-PR is a
-    search of its own)."""
+def verify(task, path, stdout, timeout, query=None):
+    """Whether the witness in an answer's output is an extension of the
+    task's semantics, checked by ananas, that contains the query for a DC
+    task (a YES) and leaves it out for a DS task (a NO, the
+    counterexample). Returns None for answers without a witness, which
+    cannot be checked, and 'timeout' if the check takes longer than
+    `timeout` seconds (VE-PR is a search of its own)."""
     witness = [line for line in stdout.splitlines() if line.startswith('w')]
     if not witness:
         return None
+    members = witness[0].split()[1:]
+    if task.startswith('DC-') and query not in members:
+        return False
+    if task.startswith('DS-') and query in members:
+        return False
     with tempfile.NamedTemporaryFile('w', suffix='.out', delete=False) as f:
         f.write('YES\n' + witness[0] + '\n')
         name = f.name
@@ -196,21 +202,24 @@ def run_one(task, instance, timeout, solver=None):
         command = [ANANAS, '-p', task, '-i', path]
     else:
         command = shlex.split(solver) + ['-p', task, '-f', path]
-    if task.startswith('DC-'):
-        command += ['-a', query_of(instance)]
+    query = query_of(instance) if task.startswith(('DC-', 'DS-')) else None
+    if query is not None:
+        command += ['-a', query]
     stdout, seconds = timed(command, timeout)
     if stdout is None:
         return 'TIMEOUT', seconds, None
     answer = answer_of(stdout)
     if answer == 'ERROR':
         print(f"[{solver or 'ananas'} on {instance}] {stdout.strip()[:200]!r}", file=sys.stderr, flush=True)
-    return answer, seconds, verify(task, path, stdout, timeout) if answer == 'YES' else None
+    # The answer that comes with an extension: YES for DC and SE, NO for DS
+    witnessed = 'NO' if task.startswith('DS-') else 'YES'
+    return answer, seconds, verify(task, path, stdout, timeout, query) if answer == witnessed else None
 
 
 def judge(answer, verified, ref):
     """What is wrong with an answer, or what is notable about it: a note
     for the output, and whether the answer counts as solved"""
-    if answer == 'YES' and verified is False:
+    if verified is False:
         return 'INVALID WITNESS', False
     if answer in ('YES', 'NO') and ref in ('YES', 'NO') and answer != ref:
         return 'WRONG', False
@@ -218,7 +227,7 @@ def judge(answer, verified, ref):
         return '', False
     if verified == 'timeout':
         return 'check timed out', True
-    if answer == 'YES' and verified:
+    if verified:
         return 'verified', True
     if ref == '?':
         return 'unconfirmed', True

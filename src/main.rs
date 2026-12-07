@@ -9,7 +9,7 @@ mod io;
 use std::collections::HashSet;
 use crate::algorithms::complete::dc_co;
 use crate::algorithms::preferred::{is_preferred, se_pr};
-use crate::algorithms::stable::{dc_st, se_st};
+use crate::algorithms::stable::{dc_st, ds_st, se_st};
 use crate::io::af_parser::read_af;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -18,6 +18,8 @@ enum Problem {
     DcCo,
     #[value(name = "DC-ST")]
     DcSt,
+    #[value(name = "DS-ST")]
+    DsSt,
     #[value(name = "SE-ST")]
     SeSt,
     #[value(name = "SE-PR")]
@@ -44,12 +46,13 @@ struct Params {
     problem: Problem,
 
     /// The argument to decide credulous acceptance for (1-indexed, as in
-    /// the input file); required for DC-CO and DC-ST
+    /// the input file); required for DC-CO, DC-ST and DS-ST
     #[arg(
         short = 'a',
         long = "argument",
         required_if_eq("problem", "DC-CO"),
-        required_if_eq("problem", "DC-ST")
+        required_if_eq("problem", "DC-ST"),
+        required_if_eq("problem", "DS-ST")
     )]
     argument: Option<usize>,
 
@@ -78,18 +81,32 @@ struct Params {
 fn print_extension(extension: Option<HashSet<usize>>) {
     match extension {
         Some(extension) => {
-            let mut extension: Vec<usize> = extension.into_iter().map(|a| a + 1).collect();
-            extension.sort_unstable();
-            let witness = extension
-                .iter()
-                .map(|a| a.to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
             println!("YES");
-            println!("w {witness}");
+            println!("{}", witness_line(extension));
         }
         None => println!("NO"),
     }
+}
+
+/// Print the answer to a skeptical problem in ICCMA format: "NO" and a
+/// line "w" with a counterexample, an extension without the argument, or
+/// "YES" if there is none
+fn print_counterexample(counterexample: Option<HashSet<usize>>) {
+    match counterexample {
+        Some(extension) => {
+            println!("NO");
+            println!("{}", witness_line(extension));
+        }
+        None => println!("YES"),
+    }
+}
+
+/// "w" and the arguments of `extension`, 1-indexed and in increasing order
+fn witness_line(extension: HashSet<usize>) -> String {
+    let mut extension: Vec<usize> = extension.into_iter().map(|a| a + 1).collect();
+    extension.sort_unstable();
+    let ids: Vec<String> = extension.iter().map(|a| a.to_string()).collect();
+    format!("w {}", ids.join(" "))
 }
 
 fn main() -> std::io::Result<()> {
@@ -104,6 +121,18 @@ fn main() -> std::io::Result<()> {
     }
 
     match params.problem {
+        Problem::DsSt => {
+            let argument = match params.argument {
+                Some(0) | None => panic!("Argument id must be >= 1"),
+                Some(arg) => arg - 1,
+            };
+            let solve_timer = ExecutionTime::start();
+            let result = ds_st(&af, argument, params.verbose);
+            if params.verbose {
+                println!("Solving time: {}", solve_timer.get_elapsed_time());
+            }
+            print_counterexample(result);
+        }
         Problem::DcCo | Problem::DcSt | Problem::SeSt => {
             let argument = params.argument.map(|arg| {
                 if arg == 0 {

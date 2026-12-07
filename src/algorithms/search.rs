@@ -541,6 +541,15 @@ impl<'a> Solver<'a> {
         result
     }
 
+    /// Under stable semantics in the topological order, decide the cone of
+    /// `args` first, as for assumptions (see `decide`): for a query that is
+    /// not an assumption, such as an argument to be kept out by a clause
+    pub fn focus(&mut self, args: &[usize]) {
+        if !self.components.is_empty() {
+            self.cone_first(args);
+        }
+    }
+
     /// Under stable semantics, regroup the arguments so that the cone of
     /// `assumptions` -- they and every argument with an attack path to
     /// them -- comes first, in topological order, and then the rest, in

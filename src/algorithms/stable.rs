@@ -1,8 +1,8 @@
-//! Stable semantics: DC-ST and SE-ST.
+//! Stable semantics: DC-ST, DS-ST and SE-ST.
 
 use std::collections::HashSet;
 use crate::af::AF;
-use crate::algorithms::lit::Semantics;
+use crate::algorithms::lit::{Lit, Semantics};
 use crate::algorithms::search::{Order, Outcome, Solver};
 
 /// Decide DC-ST: is `arg` credulously accepted with respect to the stable
@@ -11,6 +11,24 @@ use crate::algorithms::search::{Order, Outcome, Solver};
 /// stderr.
 pub fn dc_st(af: &AF, arg: usize, verbose: bool) -> Option<HashSet<usize>> {
     stable(af, &[arg], verbose, "dc_st")
+}
+
+/// Decide DS-ST: is `arg` skeptically accepted with respect to the stable
+/// semantics, in every stable extension of `af`? Returns a stable extension
+/// without `arg` if there is one -- the answer NO, with its counterexample
+/// -- and `None` if there is none, also when `af` has no stable extension
+/// at all. One search, kept from `arg` by the clause `Out(arg)` and
+/// deciding `arg`'s cone first, as DC-ST does. If `verbose`, prints search
+/// diagnostics to stderr.
+pub fn ds_st(af: &AF, arg: usize, verbose: bool) -> Option<HashSet<usize>> {
+    let mut search = Solver::new(af, Semantics::Stable, verbose);
+    search.focus(&[arg]);
+    search.add_clause(&[Lit::Out(arg)]);
+    let answer = search.solve(&[]);
+    if verbose {
+        eprintln!("[ds_st stats] {}", search.stats());
+    }
+    answer
 }
 
 /// Solve SE-ST: return some stable extension of `af`, or `None` if it has
@@ -186,6 +204,73 @@ mod tests {
             .map(|bits| (0..n).filter(|&a| bits & (1 << a) != 0).collect())
             .filter(|set| af.is_stable(set))
             .collect()
+    }
+
+    #[test]
+    fn test_ds_st_matches_brute_force() {
+        let mut rng = Rng::new(51);
+        let (mut accepted, mut counterexamples, mut none_stable) = (0, 0, 0);
+        for round in 0..600 {
+            let n = 2 + rng.below(9);
+            let percent = [10, 20, 35, 50][rng.below(4)];
+            let mut af = random_af(&mut rng, n, percent);
+            if rng.below(2) == 1 {
+                af = paired(af);
+            }
+            let stable = stable_extensions(&af);
+            none_stable += stable.is_empty() as usize;
+            for arg in 0..n {
+                let expected = stable.iter().all(|set| set.contains(&arg));
+                match ds_st(&af, arg, false) {
+                    Some(counterexample) => {
+                        assert!(!expected, "round {round}, arg {arg}: NO, but every stable extension contains it\n{af}");
+                        assert!(af.is_stable(&counterexample) && !counterexample.contains(&arg),
+                            "round {round}, arg {arg}: {counterexample:?} is no counterexample\n{af}");
+                        counterexamples += 1;
+                    }
+                    None => {
+                        assert!(expected, "round {round}, arg {arg}: YES, but {:?} is stable without it\n{af}",
+                            stable.iter().find(|s| !s.contains(&arg)));
+                        accepted += 1;
+                    }
+                }
+            }
+        }
+        assert!(accepted > 300 && counterexamples > 300 && none_stable > 50,
+            "too few cases: {accepted} accepted, {counterexamples} counterexamples, {none_stable} without stable extensions");
+    }
+
+    // On layered frameworks the cone of the query comes first; the answers
+    // agree with DC-ST and SE-ST: arg is skeptically accepted exactly when
+    // no stable extension leaves it out
+    #[test]
+    fn test_ds_st_layered() {
+        let mut rng = Rng::new(52);
+        let mut answers = [0, 0];
+        for round in 0..300 {
+            let k = 2 + rng.below(5);
+            let size = 4 + rng.below(8);
+            let (inner, cross) = (4 + rng.below(12), 2 + rng.below(8));
+            let af = paired(layered(&mut rng, k, size, inner, cross));
+            let arg = rng.below(af.argument_count());
+            match ds_st(&af, arg, false) {
+                Some(counterexample) => {
+                    assert!(af.is_stable(&counterexample) && !counterexample.contains(&arg), "round {round}\n{af}");
+                    answers[0] += 1;
+                }
+                None => {
+                    // Every stable extension contains arg: none attacks it
+                    if let Some(extension) = se_st(&af, false) {
+                        assert!(extension.contains(&arg), "round {round}: YES, but {extension:?} leaves {arg} out\n{af}");
+                    }
+                    for b in af.attackers(arg) {
+                        assert!(dc_st(&af, *b, false).is_none(), "round {round}: attacker {b} of {arg} is credulously accepted\n{af}");
+                    }
+                    answers[1] += 1;
+                }
+            }
+        }
+        assert!(answers[0] > 50 && answers[1] > 50, "answers too one-sided: {answers:?}");
     }
 
     #[test]
