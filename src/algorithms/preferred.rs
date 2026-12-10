@@ -4,6 +4,7 @@
 //! maximal complete extension. `se_pr` follows Algorithm 2 of the KR'26
 //! paper: it goes through the framework's strongly connected components,
 //! sources first, and settles each with a search confined to it.
+//! `ds_pr` grows its guesses the same way (`Rest::settle`).
 //! `grow_to_preferred` and `is_preferred` instead put one question to a
 //! complete-semantics `Solver` on the whole framework: is there a complete
 //! extension that contains a complete extension `e` and some argument
@@ -62,73 +63,28 @@ fn se_pr_counting(af: &AF, verbose: bool) -> (HashSet<usize>, usize, usize) {
     let mut rest = Rest::new(af);
     let grounded: Vec<usize> = (0..af.argument_count()).filter(|&a| rest.defended(a)).collect();
     rest.accept(grounded);
-    let components = topological_components(af);
-    let mut groups = vec![Vec::new(); components.iter().max().map_or(0, |&c| c + 1)];
-    for (a, &c) in components.iter().enumerate() {
-        groups[c].push(a);
-    }
-    let (mut accepted, mut dropped, mut decisions, mut conflicts) = (0, 0, 0, 0);
-    let started = Instant::now();
-    for group in &groups {
-        loop {
-            let remainder: Vec<usize> = group.iter().copied().filter(|&a| rest.alive[a]).collect();
-            if remainder.is_empty() {
-                break;
-            }
-            // A source component of the remainder: its arguments
-            // numbered 0 in topological order
-            let source: Vec<usize> = if remainder.len() == 1 {
-                remainder
-            } else {
-                let order = topological_components(&rest.induced(&remainder));
-                remainder.iter().zip(&order).filter(|&(_, &c)| c == 0).map(|(&a, _)| a).collect()
-            };
-            let candidates: Vec<Lit> = (0..source.len())
-                .filter(|&i| !rest.blocked[source[i]])
-                .map(Lit::In)
-                .collect();
-            let found = if candidates.is_empty() {
-                None
-            } else {
-                let sub = rest.induced(&source);
-                let mut solver = Solver::new(&sub, Semantics::Complete, false);
-                solver.add_clause(&candidates);
-                let found = solver.solve(&[]);
-                decisions += solver.stats().decisions;
-                conflicts += solver.stats().conflicts;
-                if verbose && source.len() >= LOGGED {
-                    eprintln!(
-                        "[se_pr step] t={:.1}s component of {} (of {} left in its group): {} decisions={} conflicts={}",
-                        started.elapsed().as_secs_f64(),
-                        source.len(),
-                        group.iter().filter(|&&a| rest.alive[a]).count(),
-                        found.as_ref().map_or("none".to_string(), |e| format!("accepted {}", e.len())),
-                        solver.stats().decisions,
-                        solver.stats().conflicts
-                    );
-                }
-                found
-            };
-            match found {
-                Some(extension) => {
-                    accepted += 1;
-                    rest.accept(extension.into_iter().map(|i| source[i]).collect());
-                }
-                None => {
-                    dropped += 1;
-                    rest.drop_component(&source);
-                }
-            }
-        }
-    }
+    let settled = rest.settle(verbose);
     if verbose {
         eprintln!(
-            "[se_pr] {} arguments, {accepted} components gave arguments, {dropped} were dropped; \
-             searches: decisions={decisions} conflicts={conflicts}",
-            rest.extension.len()
+            "[se_pr] {} arguments, {} components gave arguments, {} were dropped; \
+             searches: decisions={} conflicts={}",
+            rest.extension.len(),
+            settled.accepted,
+            settled.dropped,
+            settled.decisions,
+            settled.conflicts
         );
     }
-    (rest.extension.into_iter().collect(), accepted, dropped)
+    (rest.extension.into_iter().collect(), settled.accepted, settled.dropped)
+}
+
+/// What `Rest::settle` did: components that gave arguments (Lemma 2),
+/// components dropped (Lemma 1), and the totals of its searches
+struct Settled {
+    accepted: usize,
+    dropped: usize,
+    decisions: usize,
+    conflicts: usize,
 }
 
 /// What `se_pr` has collected, and the framework still to be searched
@@ -189,6 +145,78 @@ impl<'a> Rest<'a> {
                 }
             }
         }
+    }
+
+    /// Settle the rest, Algorithm 2's loop: go through the original
+    /// components in topological order, and within each, source component
+    /// by source component of what is left of it, accept a non-empty
+    /// complete extension of the source component (Lemma 2) or drop it
+    /// (Lemma 1), until nothing is left. The extension must be admissible
+    /// and contain every argument it defends; it ends up preferred in the
+    /// framework whose blocked arguments attack themselves. If `verbose`,
+    /// prints each search on a component of at least `LOGGED` arguments.
+    fn settle(&mut self, verbose: bool) -> Settled {
+        let af = self.af;
+        let components = topological_components(af);
+        let mut groups = vec![Vec::new(); components.iter().max().map_or(0, |&c| c + 1)];
+        for (a, &c) in components.iter().enumerate() {
+            groups[c].push(a);
+        }
+        let mut settled = Settled { accepted: 0, dropped: 0, decisions: 0, conflicts: 0 };
+        let started = Instant::now();
+        for group in &groups {
+            loop {
+                let remainder: Vec<usize> = group.iter().copied().filter(|&a| self.alive[a]).collect();
+                if remainder.is_empty() {
+                    break;
+                }
+                // A source component of the remainder: its arguments
+                // numbered 0 in topological order
+                let source: Vec<usize> = if remainder.len() == 1 {
+                    remainder
+                } else {
+                    let order = topological_components(&self.induced(&remainder));
+                    remainder.iter().zip(&order).filter(|&(_, &c)| c == 0).map(|(&a, _)| a).collect()
+                };
+                let candidates: Vec<Lit> = (0..source.len())
+                    .filter(|&i| !self.blocked[source[i]])
+                    .map(Lit::In)
+                    .collect();
+                let found = if candidates.is_empty() {
+                    None
+                } else {
+                    let sub = self.induced(&source);
+                    let mut solver = Solver::new(&sub, Semantics::Complete, false);
+                    solver.add_clause(&candidates);
+                    let found = solver.solve(&[]);
+                    settled.decisions += solver.stats().decisions;
+                    settled.conflicts += solver.stats().conflicts;
+                    if verbose && source.len() >= LOGGED {
+                        eprintln!(
+                            "[se_pr step] t={:.1}s component of {} (of {} left in its group): {} decisions={} conflicts={}",
+                            started.elapsed().as_secs_f64(),
+                            source.len(),
+                            group.iter().filter(|&&a| self.alive[a]).count(),
+                            found.as_ref().map_or("none".to_string(), |e| format!("accepted {}", e.len())),
+                            solver.stats().decisions,
+                            solver.stats().conflicts
+                        );
+                    }
+                    found
+                };
+                match found {
+                    Some(extension) => {
+                        settled.accepted += 1;
+                        self.accept(extension.into_iter().map(|i| source[i]).collect());
+                    }
+                    None => {
+                        settled.dropped += 1;
+                        self.drop_component(&source);
+                    }
+                }
+            }
+        }
+        settled
     }
 
     /// Drop `component`, a source component of the rest with no non-empty
@@ -292,33 +320,54 @@ fn grow(solver: &mut Solver, af: &AF, mut extension: HashSet<usize>, verbose: bo
 /// its counterexample -- and `None` if there is none.
 ///
 /// A loop of guesses and checks. Guess a complete extension without `arg`
-/// that no earlier round has ruled out, and grow it as far as it goes
-/// without `arg`, to `maximal`; check whether a complete extension contains
-/// `maximal` and `arg`. If none does, `maximal` is preferred: the answer is
-/// NO. If one does, every preferred extension above `maximal` contains
-/// `arg`, and so `maximal` and all its subsets are ruled out, by the clause
-/// ``some argument outside `maximal` is in''. When there is nothing left to
-/// guess, the answer is YES. A preferred extension without `arg` is never
-/// ruled out, being a subset of no `maximal` that is not itself preferred;
-/// and each round rules out a new set, so the loop ends. If `verbose`,
-/// prints each round to stderr.
+/// that no earlier round has ruled out, and grow it to `maximal`, a
+/// maximal admissible set without `arg`; check whether a complete
+/// extension contains `maximal` and `arg`. If none does, `maximal` is
+/// preferred: the answer is NO. If one does, every preferred extension
+/// above `maximal` contains `arg`, and so `maximal` and all its subsets are
+/// ruled out, by the clause ``some argument outside `maximal` is in''. When
+/// there is nothing left to guess, the answer is YES. A preferred extension
+/// without `arg` is never ruled out, being a subset of no `maximal` that is
+/// not itself preferred; and each round rules out a new set, so the loop
+/// ends. If `verbose`, prints each round to stderr.
+///
+/// The growing is Algorithm 2 (`Rest::settle`) from the guess, in the
+/// framework where `arg` attacks itself, F': its admissible sets are those
+/// of F without `arg`, so it ends at a preferred extension of F', a maximal
+/// admissible set of F without `arg`. Any admissible set of F strictly
+/// containing it contains `arg`, and so does the complete extension it
+/// lies in: hence the check. (Growing instead by asking a solver for a
+/// larger complete extension without `arg`, again and again, took
+/// 2000--3200 rounds on the ICCMA gml frameworks, one small component at a
+/// time.)
 pub fn ds_pr(af: &AF, arg: usize, verbose: bool) -> Option<HashSet<usize>> {
     let mut guesses = Solver::new(af, Semantics::Complete, false);
     guesses.add_clause(&[Lit::Out(arg)]);
     let mut round = 0;
     while let Some(guess) = guesses.solve(&[]) {
         round += 1;
-        let mut without = Solver::new(af, Semantics::Complete, false);
-        without.add_clause(&[Lit::Out(arg)]);
-        let (maximal, steps) = grow(&mut without, af, guess, false);
+        let mut rest = Rest::new(af);
+        rest.blocked[arg] = true;
+        // The guess is complete in F, so it is admissible in F' and
+        // contains every argument it defends
+        let mut members: Vec<usize> = guess.into_iter().collect();
+        members.sort_unstable();
+        rest.accept(members);
+        let settled = rest.settle(false);
+        let maximal: HashSet<usize> = rest.extension.into_iter().collect();
         let mut with: Vec<usize> = maximal.iter().copied().collect();
         with.sort_unstable();
         with.push(arg);
         let above = Solver::new(af, Semantics::Complete, false).solve(&with);
         if verbose {
             eprintln!(
-                "[ds_pr round] {round}: grown in {steps} steps to {} arguments without the query; {}",
+                "[ds_pr round] {round}: grown to {} arguments without the query, {} components gave arguments, \
+                 {} were dropped, decisions={} conflicts={}; {}",
                 maximal.len(),
+                settled.accepted,
+                settled.dropped,
+                settled.decisions,
+                settled.conflicts,
                 if above.is_some() { "an extension above contains it, ruled out" } else { "preferred" }
             );
         }

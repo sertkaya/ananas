@@ -44,8 +44,8 @@ files and will grow into a solver for argumentation semantics (e.g. computing ex
   - `preferred.rs` — preferred semantics, built on `Solver::add_clause` (clauses every
     extension sought must satisfy): `se_pr` (SE-PR, Algorithm 2 of the paper, component by
     component; `grow_to_preferred` instead with `ANANAS_PR_GROW`), `ds_pr` (DS-PR: guess a
-    complete extension without the argument, grow it, check, rule it out) and `is_preferred`
-    (VE-PR).
+    complete extension without the argument, grow it with Algorithm 2 where the argument attacks
+    itself, check, rule it out) and `is_preferred` (VE-PR).
   - `stats.rs` — verbose diagnostics. `random_af.rs` — seeded random AFs for property tests.
 - Tests are property tests against brute-force enumeration (`is_complete`/`is_stable`) on random
   small AFs, plus hand-built cases for specific rules; run `cargo test --release`.
